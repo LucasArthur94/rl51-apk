@@ -1,0 +1,217 @@
+# Compila o Open Ultra (GPL-3.0, github.com/alexxnunes/openultra) com ajustes para o RL-51.
+name: Open Ultra RL-51 APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/rl51-apk.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar o Open Ultra (versao fixa)
+        uses: actions/checkout@v4
+        with:
+          repository: alexxnunes/openultra
+          ref: 36a88608d3d843b4263e89538b264678f60369f2
+
+      - name: Aplicar ajustes do RL-51
+        run: |
+          cat > "$RUNNER_TEMP/rl51.patch" <<'RL51_PATCH'
+          diff --git a/android/app/src/main/kotlin/dev/openultra/open_ultra/MainActivity.kt b/android/app/src/main/kotlin/dev/openultra/open_ultra/MainActivity.kt
+          index 1bb3072..0f746a0 100644
+          --- a/android/app/src/main/kotlin/dev/openultra/open_ultra/MainActivity.kt
+          +++ b/android/app/src/main/kotlin/dev/openultra/open_ultra/MainActivity.kt
+          @@ -7,8 +7,10 @@ import android.content.pm.PackageManager
+           import android.location.Geocoder
+           import android.location.Location
+           import android.location.LocationManager
+          +import android.media.AudioManager
+           import android.os.Build
+           import android.provider.Settings
+          +import android.view.KeyEvent
+           import androidx.core.content.ContextCompat
+           import io.flutter.embedding.android.FlutterActivity
+           import io.flutter.embedding.engine.FlutterEngine
+          @@ -47,6 +49,24 @@ class MainActivity : FlutterActivity() {
+                               result.success(true)
+                           }
+
+          +                "sendMediaKey" -> {
+          +                    val keyCode = when (call.argument<String>("action")) {
+          +                        "playPause" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+          +                        "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
+          +                        "previous" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+          +                        else -> null
+          +                    }
+          +                    if (keyCode == null) {
+          +                        result.error("MEDIA_KEY_ERR", "Ação desconhecida", null)
+          +                    } else {
+          +                        val audio = applicationContext
+          +                            .getSystemService(Context.AUDIO_SERVICE) as AudioManager
+          +                        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+          +                        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+          +                        result.success(true)
+          +                    }
+          +                }
+          +
+                           "isNotificationAccessGranted" -> {
+                               result.success(isNotificationListenerEnabled())
+                           }
+          diff --git a/lib/ble/ultra_ble_service.dart b/lib/ble/ultra_ble_service.dart
+          index 501fa4e..7e6dcc4 100644
+          --- a/lib/ble/ultra_ble_service.dart
+          +++ b/lib/ble/ultra_ble_service.dart
+          @@ -942,6 +942,12 @@ class UltraBleService extends ChangeNotifier {
+                     unawaited(_respondAutoWeatherRequest());
+                   }
+                   break;
+          +      case BcOpcode.musicControl:
+          +        final action = BcParser.parseMusicAction(frame);
+          +        if (action != null) {
+          +          unawaited(AndroidNativeBridge.sendMediaKey(action));
+          +        }
+          +        break;
+                 case BcOpcode.dailyTotals:
+                   _activity = BcParser.parseDailyTotals(frame);
+                   _recordAndNotifyHealth();
+          diff --git a/lib/platform/android_bridge.dart b/lib/platform/android_bridge.dart
+          index 8b3d6c1..f528086 100644
+          --- a/lib/platform/android_bridge.dart
+          +++ b/lib/platform/android_bridge.dart
+          @@ -77,6 +77,14 @@ abstract final class AndroidNativeBridge {
+               } catch (_) {}
+             }
+
+          +  /// Repassa um botão de música do relógio ao player ativo no celular.
+          +  static Future<void> sendMediaKey(String action) async {
+          +    if (!isAndroid) return;
+          +    try {
+          +      await _method.invokeMethod<void>('sendMediaKey', {'action': action});
+          +    } catch (_) {}
+          +  }
+          +
+             static Future<bool> isNotificationAccessGranted() async {
+               if (!isAndroid) return false;
+               try {
+          diff --git a/lib/protocol/bc_frame.dart b/lib/protocol/bc_frame.dart
+          index f4ec824..b608f90 100644
+          --- a/lib/protocol/bc_frame.dart
+          +++ b/lib/protocol/bc_frame.dart
+          @@ -30,6 +30,7 @@ abstract final class BcOpcode {
+             static const int alarms = 0x5A;
+             static const int heartRateSeries = 0x5F;
+             static const int spo2Series = 0x60;
+          +  static const int musicControl = 0x65;
+             static const int dailySummary = 0x66;
+             static const int dailyTotals = 0x69;
+             static const int bloodPressureSeries = 0x6B;
+          diff --git a/lib/protocol/bc_parser.dart b/lib/protocol/bc_parser.dart
+          index 216b10e..cc75575 100644
+          --- a/lib/protocol/bc_parser.dart
+          +++ b/lib/protocol/bc_parser.dart
+          @@ -60,7 +60,7 @@ abstract final class BcParser {
+             /// - [0..3]: steps (uint32 LE)
+             /// - [4..7]: calories × 10 (uint32 LE) -> kcal = val / 10.0
+             /// - [8..11]: distance × 10000 km? (ex.: 2744 -> 0.27 km => val / 10000.0 km)
+          -  /// - [12..15]: heart rate bpm (uint32 LE)
+          +  /// - [12]: heart rate bpm (no RL-51, [13] traz outro valor, então não é uint32)
+             static DailyActivityTotals? parseDailyTotals(BcFrame frame, {DateTime? now}) {
+               if (frame.cmd != BcOpcode.dailyTotals || frame.payload.length < 16) {
+                 return null;
+          @@ -68,7 +68,7 @@ abstract final class BcParser {
+               final steps = _u32le(frame.payload, 0);
+               final calRaw = _u32le(frame.payload, 4);
+               final distRaw = _u32le(frame.payload, 8);
+          -    final hr = _u32le(frame.payload, 12);
+          +    final hr = frame.payload[12];
+               return DailyActivityTotals(
+                 steps: steps,
+                 caloriesKcal: (calRaw / 10.0),
+          @@ -78,6 +78,22 @@ abstract final class BcParser {
+               );
+             }
+
+          +  /// `0x65`: Botões da tela de música (capturado no RL-51, NJ-A-LNK-2.0.1).
+          +  /// `BC 65 03 01 <02|03|04> <chk>`; retorna `null` se o código for desconhecido.
+          +  static String? parseMusicAction(BcFrame frame) {
+          +    if (frame.cmd != BcOpcode.musicControl ||
+          +        frame.direction != BcDirection.notify ||
+          +        frame.payload.length != 1) {
+          +      return null;
+          +    }
+          +    return switch (frame.payload[0]) {
+          +      0x02 => 'playPause',
+          +      0x03 => 'next',
+          +      0x04 => 'previous',
+          +      _ => null,
+          +    };
+          +  }
+          +
+             /// `0x51`: Notificação em tempo real de atividade (16 bytes: 4 × uint32 LE).
+             static DailyActivityTotals? parseRealtimeActivity(
+               BcFrame frame, {
+          @@ -528,6 +544,8 @@ abstract final class BcParser {
+                   return frame.direction == BcDirection.notify
+                       ? 'Firmware: ${parseFirmwareVersion(frame)}'
+                       : 'Consultar firmware';
+          +      case BcOpcode.musicControl:
+          +        return 'Música: ${parseMusicAction(frame) ?? 'código desconhecido'}';
+                 case BcOpcode.userProfile:
+                   return 'Atualizar perfil físico';
+                 case BcOpcode.distanceUnit:
+          diff --git a/test/bc_protocol_test.dart b/test/bc_protocol_test.dart
+          index a3d4461..a4a55fb 100644
+          --- a/test/bc_protocol_test.dart
+          +++ b/test/bc_protocol_test.dart
+          @@ -32,6 +32,23 @@ void main() {
+                 expect(b.isCharging, isFalse);
+               });
+
+          +    test('RL-51: botões de música (0x65)', () {
+          +      String? action(String hex) =>
+          +          BcParser.parseMusicAction(BcFrame.tryParse(BcFrame.hexToBytes(hex))!);
+          +      expect(action('BC6503010202'), 'playPause');
+          +      expect(action('BC6503010303'), 'next');
+          +      expect(action('BC6503010404'), 'previous');
+          +      expect(action('BC6503010909'), isNull);
+          +    });
+          +
+          +    test('RL-51: totais do dia (0x69) com byte extra após a FC', () {
+          +      final act = BcParser.parseDailyTotals(BcFrame.tryParse(BcFrame.hexToBytes(
+          +        'BC6903141B0000000600000080000000686200006200720140',
+          +      ))!)!;
+          +      expect(act.steps, 27);
+          +      expect(act.heartRateBpm, 104);
+          +    });
+          +
+               test('parse device capabilities (0x79)', () {
+                 final raw = BcFrame.hexToBytes(
+                   'BC7903382601F000BD00A000000000000000010101010101010707070101040001010001010100012E00000001010001030101010101000000000000D5',
+          RL51_PATCH
+          git apply --whitespace=nowarn "$RUNNER_TEMP/rl51.patch"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - run: flutter pub get
+      - run: flutter test
+      - run: flutter build apk --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: open-ultra-rl51
+          path: build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 14
