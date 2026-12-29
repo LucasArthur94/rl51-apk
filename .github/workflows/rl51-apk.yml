@@ -63,8 +63,130 @@ jobs:
                            "isNotificationAccessGranted" -> {
                                result.success(isNotificationListenerEnabled())
                            }
+          diff --git a/android/app/src/main/kotlin/dev/openultra/open_ultra/UltraNotificationListener.kt b/android/app/src/main/kotlin/dev/openultra/open_ultra/UltraNotificationListener.kt
+          index a078687..c043142 100644
+          --- a/android/app/src/main/kotlin/dev/openultra/open_ultra/UltraNotificationListener.kt
+          +++ b/android/app/src/main/kotlin/dev/openultra/open_ultra/UltraNotificationListener.kt
+          @@ -1,6 +1,10 @@
+           package dev.openultra.open_ultra
+
+          +import android.annotation.SuppressLint
+           import android.app.Notification
+          +import android.bluetooth.BluetoothManager
+          +import android.bluetooth.BluetoothProfile
+          +import android.content.Context
+           import android.os.Handler
+           import android.os.Looper
+           import android.service.notification.NotificationListenerService
+          @@ -18,20 +22,104 @@ class UltraNotificationListener : NotificationListenerService() {
+                   private val mainHandler = Handler(Looper.getMainLooper())
+               }
+
+          +    /** Chave da notificação da chamada que está tocando, se houver. */
+          +    private var ringingKey: String? = null
+          +    private var headset: BluetoothProfile? = null
+          +
+          +    override fun onListenerConnected() {
+          +        super.onListenerConnected()
+          +        try {
+          +            val manager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+          +            manager?.adapter?.getProfileProxy(
+          +                applicationContext,
+          +                object : BluetoothProfile.ServiceListener {
+          +                    override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+          +                        headset = proxy
+          +                    }
+          +
+          +                    override fun onServiceDisconnected(profile: Int) {
+          +                        headset = null
+          +                    }
+          +                },
+          +                BluetoothProfile.HEADSET
+          +            )
+          +        } catch (_: Throwable) {
+          +        }
+          +    }
+          +
+          +    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+          +        if (sbn != null && sbn.key == ringingKey) endRinging(sbn.packageName)
+          +    }
+          +
+          +    private fun isRinging(n: Notification): Boolean {
+          +        // android.callType (CallStyle): 1 = recebida, 2 = em andamento, 3 = triagem.
+          +        return when (n.extras?.getInt("android.callType", 0) ?: 0) {
+          +            1, 3 -> true
+          +            2 -> false
+          +            else -> n.fullScreenIntent != null
+          +        }
+          +    }
+          +
+          +    /** Nomes dos aparelhos que já recebem chamadas direto pelo Bluetooth. */
+          +    @SuppressLint("MissingPermission")
+          +    private fun callAudioDevices(): List<String> = try {
+          +        headset?.connectedDevices?.mapNotNull { it.name } ?: emptyList()
+          +    } catch (_: Throwable) {
+          +        emptyList()
+          +    }
+          +
+          +    private fun handleCall(sbn: StatusBarNotification, title: String, text: String) {
+          +        if (isRinging(sbn.notification)) {
+          +            if (ringingKey == sbn.key) return
+          +            ringingKey = sbn.key
+          +            emitCall(sbn.packageName, "ringing", title, text)
+          +        } else if (ringingKey == sbn.key) {
+          +            endRinging(sbn.packageName) // atendida
+          +        }
+          +    }
+          +
+          +    private fun endRinging(pkg: String) {
+          +        ringingKey = null
+          +        emitCall(pkg, "ended", "", "")
+          +    }
+          +
+          +    private fun emitCall(pkg: String, state: String, title: String, text: String) {
+          +        val payload = hashMapOf<String, Any>(
+          +            "package" to pkg,
+          +            "title" to title,
+          +            "text" to text,
+          +            "category" to Notification.CATEGORY_CALL,
+          +            "callState" to state,
+          +            "callDevices" to callAudioDevices(),
+          +            "timestamp" to System.currentTimeMillis()
+          +        )
+          +        mainHandler.post {
+          +            try {
+          +                eventSink?.success(payload)
+          +            } catch (_: Throwable) {
+          +            }
+          +        }
+          +    }
+          +
+               override fun onNotificationPosted(sbn: StatusBarNotification?) {
+                   val sink = eventSink ?: return
+                   val statusBar = sbn ?: return
+                   val pkg = statusBar.packageName ?: return
+                   if (pkg == applicationContext.packageName) return
+          -        if (statusBar.isOngoing) return
+          -
+                   val notification = statusBar.notification ?: return
+          +        val isCall = notification.category == Notification.CATEGORY_CALL
+          +        if (statusBar.isOngoing && !isCall) return
+          +
+                   val extras = notification.extras ?: return
+                   val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+                   val text = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
+                       ?: extras.getCharSequence(Notification.EXTRA_TEXT))
+                       ?.toString()?.trim().orEmpty()
+
+          +        if (isCall) {
+          +            handleCall(statusBar, title, text)
+          +            return
+          +        }
+                   if (title.isEmpty() && text.isEmpty()) return
+
+                   val payload = hashMapOf<String, Any>(
           diff --git a/lib/ble/ultra_ble_service.dart b/lib/ble/ultra_ble_service.dart
-          index 501fa4e..6609c47 100644
+          index 501fa4e..6bd7a6d 100644
           --- a/lib/ble/ultra_ble_service.dart
           +++ b/lib/ble/ultra_ble_service.dart
           @@ -609,9 +609,9 @@ class UltraBleService extends ChangeNotifier {
@@ -79,7 +201,37 @@ jobs:
                  ),
                );
              }
-          @@ -652,25 +652,26 @@ class UltraBleService extends ChangeNotifier {
+          @@ -644,33 +644,55 @@ class UltraBleService extends ChangeNotifier {
+               _phoneNotifSub = null;
+             }
+
+          +  bool _callScreenShown = false;
+          +
+          +  Future<void> _onPhoneCall(IncomingPhoneNotification n) async {
+          +    try {
+          +      if (n.callState == 'ended') {
+          +        if (!_callScreenShown) return;
+          +        _callScreenShown = false;
+          +        await sendFrame(BcParser.buildCallEnded());
+          +        return;
+          +      }
+          +      final prefs = storage?.notificationPreferences;
+          +      if (prefs == null || !prefs.enabled || !prefs.calls) return;
+          +      // Se o relógio já recebe chamadas pelo Bluetooth, não duplica a tela.
+          +      final watchName = _connectedDevice?.platformName ?? '';
+          +      if (watchName.isNotEmpty && n.callDevices.contains(watchName)) return;
+          +      final caller = n.title.isEmpty ? 'Ligação recebida' : n.title;
+          +      _callScreenShown = true;
+          +      await sendFrame(BcParser.buildIncomingCall(caller, n.text));
+          +    } catch (_) {}
+          +  }
+          +
+             Future<void> _onPhoneNotification(IncomingPhoneNotification n) async {
+               if (!isConnected) return;
+          +    if (n.callState.isNotEmpty) return _onPhoneCall(n);
+               final prefs = storage?.notificationPreferences;
+               if (prefs == null || !prefs.enabled) return;
+
                final pkg = n.packageName.toLowerCase();
                int? appType;
                if (pkg.contains('whatsapp')) {
@@ -89,8 +241,7 @@ jobs:
                    pkg.contains('telecom') ||
                    n.category == 'call') {
           -      if (prefs.calls) appType = 0x01;
-          +      // 0x01 abre a tela de chamada; aqui só chegam avisos, então usa perdida/genérico.
-          +      if (prefs.calls) appType = n.category == 'call' ? 0x00 : 0x02;
+          +      if (prefs.calls) appType = 0x02; // chamada perdida
                } else if (pkg.contains('mms') ||
                    pkg.contains('messaging') ||
                    pkg.contains('sms')) {
@@ -113,7 +264,7 @@ jobs:
                }
 
                if (appType == null) return;
-          @@ -942,6 +943,12 @@ class UltraBleService extends ChangeNotifier {
+          @@ -942,6 +964,12 @@ class UltraBleService extends ChangeNotifier {
                      unawaited(_respondAutoWeatherRequest());
                    }
                    break;
@@ -127,10 +278,42 @@ jobs:
                    _activity = BcParser.parseDailyTotals(frame);
                    _recordAndNotifyHealth();
           diff --git a/lib/platform/android_bridge.dart b/lib/platform/android_bridge.dart
-          index 8b3d6c1..f528086 100644
+          index 8b3d6c1..2551e74 100644
           --- a/lib/platform/android_bridge.dart
           +++ b/lib/platform/android_bridge.dart
-          @@ -77,6 +77,14 @@ abstract final class AndroidNativeBridge {
+          @@ -11,12 +11,20 @@ class IncomingPhoneNotification {
+             final String category;
+             final DateTime timestamp;
+
+          +  /// `ringing`, `ended` ou vazio quando não é chamada.
+          +  final String callState;
+          +
+          +  /// Aparelhos que já recebem a chamada direto pelo Bluetooth.
+          +  final List<String> callDevices;
+          +
+             const IncomingPhoneNotification({
+               required this.packageName,
+               required this.title,
+               required this.text,
+               required this.category,
+               required this.timestamp,
+          +    this.callState = '',
+          +    this.callDevices = const [],
+             });
+           }
+
+          @@ -49,6 +57,10 @@ abstract final class AndroidNativeBridge {
+                   title: (map['title'] as String?) ?? '',
+                   text: (map['text'] as String?) ?? '',
+                   category: (map['category'] as String?) ?? '',
+          +        callState: (map['callState'] as String?) ?? '',
+          +        callDevices: ((map['callDevices'] as List?) ?? const [])
+          +            .whereType<String>()
+          +            .toList(),
+                   timestamp: DateTime.fromMillisecondsSinceEpoch(
+                     (map['timestamp'] as num?)?.toInt() ??
+                         DateTime.now().millisecondsSinceEpoch,
+          @@ -77,6 +89,14 @@ abstract final class AndroidNativeBridge {
                } catch (_) {}
              }
 
@@ -146,19 +329,20 @@ jobs:
                if (!isAndroid) return false;
                try {
           diff --git a/lib/protocol/bc_frame.dart b/lib/protocol/bc_frame.dart
-          index f4ec824..d1473d6 100644
+          index f4ec824..53c9b00 100644
           --- a/lib/protocol/bc_frame.dart
           +++ b/lib/protocol/bc_frame.dart
-          @@ -21,7 +21,7 @@ abstract final class BcOpcode {
+          @@ -21,7 +21,8 @@ abstract final class BcOpcode {
              static const int battery = 0x48;
              static const int stepGoal = 0x49;
              static const int steps30Min = 0x4A;
           -  static const int pushNotification = 0x4C;
+          +  static const int phoneControl = 0x6F;
           +  static const int pushNotification = 0x0B; // 0x4C não exibe nada no RL-51
              static const int deviceSettings = 0x4E;
              static const int sleepHistory = 0x4F;
              static const int realtimeActivity = 0x51;
-          @@ -30,6 +30,7 @@ abstract final class BcOpcode {
+          @@ -30,6 +31,7 @@ abstract final class BcOpcode {
              static const int alarms = 0x5A;
              static const int heartRateSeries = 0x5F;
              static const int spo2Series = 0x60;
@@ -167,7 +351,7 @@ jobs:
              static const int dailyTotals = 0x69;
              static const int bloodPressureSeries = 0x6B;
           diff --git a/lib/protocol/bc_parser.dart b/lib/protocol/bc_parser.dart
-          index 216b10e..212ecf9 100644
+          index 216b10e..7b0f699 100644
           --- a/lib/protocol/bc_parser.dart
           +++ b/lib/protocol/bc_parser.dart
           @@ -60,7 +60,7 @@ abstract final class BcParser {
@@ -211,7 +395,7 @@ jobs:
              /// `0x51`: Notificação em tempo real de atividade (16 bytes: 4 × uint32 LE).
              static DailyActivityTotals? parseRealtimeActivity(
                BcFrame frame, {
-          @@ -251,25 +267,51 @@ abstract final class BcParser {
+          @@ -251,25 +267,66 @@ abstract final class BcParser {
                );
              }
 
@@ -255,6 +439,21 @@ jobs:
                );
              }
 
+          +  /// `0x0B` com código `0x01`: abre a tela de chamada recebida.
+          +  static BcFrame buildIncomingCall(String caller, String detail) =>
+          +      buildPushNotification(
+          +        appType: 0x01,
+          +        title: detail.trim().isEmpty ? '' : caller,
+          +        message: detail.trim().isEmpty ? caller : detail,
+          +      );
+          +
+          +  /// `0x6F`: fecha a tela de chamada no relógio.
+          +  static BcFrame buildCallEnded() => BcFrame.build(
+          +        cmd: BcOpcode.phoneControl,
+          +        direction: BcDirection.write,
+          +        payload: const [0x00],
+          +      );
+          +
           +  /// Limita o texto a [max] bytes UTF-8 sem partir caracteres.
           +  static String _cutUtf8(String text, int max) {
           +    final out = StringBuffer();
@@ -271,7 +470,7 @@ jobs:
              /// `0x43`: Sincroniza data/hora local no relógio (`uint32 LE`).
              static BcFrame buildSyncTime(DateTime localTime) {
                // No protocolo observado (`BC430204 9C57266B 84`), o relógio recebe Unix epoch ajustado pelo offset local.
-          @@ -528,6 +570,8 @@ abstract final class BcParser {
+          @@ -528,6 +585,8 @@ abstract final class BcParser {
                    return frame.direction == BcDirection.notify
                        ? 'Firmware: ${parseFirmwareVersion(frame)}'
                        : 'Consultar firmware';
@@ -294,10 +493,10 @@ jobs:
                    message: item.name,
                  ),
           diff --git a/test/bc_protocol_test.dart b/test/bc_protocol_test.dart
-          index a3d4461..8c18d66 100644
+          index a3d4461..200d5e2 100644
           --- a/test/bc_protocol_test.dart
           +++ b/test/bc_protocol_test.dart
-          @@ -32,6 +32,39 @@ void main() {
+          @@ -32,6 +32,45 @@ void main() {
                  expect(b.isCharging, isFalse);
                });
 
@@ -324,6 +523,12 @@ jobs:
           +      );
           +      expect(long.payload.length, 3 + 60 + 2 + 120);
           +      expect(BcFrame.tryParse(long.toBytes()), isNotNull);
+          +    });
+          +
+          +    test('RL-51: abrir e fechar a tela de chamada', () {
+          +      expect(BcParser.buildIncomingCall('TESTE', 'Ola Lucas').toHex(),
+          +          'BC0B021301050954455354453A204F6C61204C7563617322');
+          +      expect(BcParser.buildCallEnded().toHex(), 'BC6F02010000');
           +    });
           +
           +    test('RL-51: totais do dia (0x69) com byte extra após a FC', () {
