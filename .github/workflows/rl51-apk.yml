@@ -104,7 +104,7 @@ jobs:
                    val enabled = Settings.Secure.getString(
                        contentResolver,
           diff --git a/lib/ble/ultra_ble_service.dart b/lib/ble/ultra_ble_service.dart
-          index 501fa4e..82d6ddc 100644
+          index 501fa4e..7d21451 100644
           --- a/lib/ble/ultra_ble_service.dart
           +++ b/lib/ble/ultra_ble_service.dart
           @@ -609,9 +609,9 @@ class UltraBleService extends ChangeNotifier {
@@ -153,7 +153,7 @@ jobs:
                }
 
                if (appType == null) return;
-          @@ -697,6 +698,39 @@ class UltraBleService extends ChangeNotifier {
+          @@ -697,6 +698,40 @@ class UltraBleService extends ChangeNotifier {
                } catch (_) {}
              }
 
@@ -161,7 +161,8 @@ jobs:
           +
           +  /// Executa o botão de música e, ao trocar de faixa, avisa o relógio do novo nome.
           +  Future<void> _handleMusicAction(String action) async {
-          +    if (action == 'playPause') {
+          +    if (action == 'playPause' ||
+          +        !(storage?.trackNotificationEnabled ?? false)) {
           +      await AndroidNativeBridge.sendMediaKey(action);
           +      return;
           +    }
@@ -193,7 +194,7 @@ jobs:
              /// Tenta reconectar automaticamente ao último relógio salvo (se já estiver pareado/conectado).
              Future<void> tryAutoReconnect() async {
                if (kIsWeb || isConnected || _isConnecting) return;
-          @@ -942,6 +976,12 @@ class UltraBleService extends ChangeNotifier {
+          @@ -942,6 +977,12 @@ class UltraBleService extends ChangeNotifier {
                      unawaited(_respondAutoWeatherRequest());
                    }
                    break;
@@ -206,6 +207,56 @@ jobs:
                  case BcOpcode.dailyTotals:
                    _activity = BcParser.parseDailyTotals(frame);
                    _recordAndNotifyHealth();
+          diff --git a/lib/integrations/health_storage.dart b/lib/integrations/health_storage.dart
+          index 09791d7..075fb2c 100644
+          --- a/lib/integrations/health_storage.dart
+          +++ b/lib/integrations/health_storage.dart
+          @@ -110,6 +110,7 @@ class HealthStorageService extends ChangeNotifier {
+             static const _kAutoWeatherKey = 'open_ultra_auto_weather_v1';
+             static const _kUseGpsWeatherKey = 'open_ultra_use_gps_weather_v1';
+             static const _kKeepAliveKey = 'open_ultra_keep_alive_v1';
+          +  static const _kTrackNotifKey = 'open_ultra_track_notif_v1';
+             static const _kPhysicalProfileKey = 'open_ultra_physical_profile_v1';
+             static const _kWatchPrefsKey = 'open_ultra_watch_prefs_v1';
+             static const _kNotifPrefsKey = 'open_ultra_notif_prefs_v1';
+          @@ -123,6 +124,7 @@ class HealthStorageService extends ChangeNotifier {
+             bool _autoWeatherEnabled = true;
+             bool _useGpsWeather = true;
+             bool _keepAliveEnabled = true;
+          +  bool _trackNotificationEnabled = false;
+             UserPhysicalProfile _physicalProfile = const UserPhysicalProfile();
+             WatchPreferences _watchPreferences = const WatchPreferences();
+             NotificationPreferences _notificationPreferences =
+          @@ -137,6 +139,7 @@ class HealthStorageService extends ChangeNotifier {
+             bool get autoWeatherEnabled => _autoWeatherEnabled;
+             bool get useGpsWeather => _useGpsWeather;
+             bool get keepAliveEnabled => _keepAliveEnabled;
+          +  bool get trackNotificationEnabled => _trackNotificationEnabled;
+             UserPhysicalProfile get physicalProfile => _physicalProfile;
+             WatchPreferences get watchPreferences => _watchPreferences;
+             NotificationPreferences get notificationPreferences =>
+          @@ -154,6 +157,7 @@ class HealthStorageService extends ChangeNotifier {
+               _autoWeatherEnabled = prefs.getBool(_kAutoWeatherKey) ?? true;
+               _useGpsWeather = prefs.getBool(_kUseGpsWeatherKey) ?? true;
+               _keepAliveEnabled = prefs.getBool(_kKeepAliveKey) ?? true;
+          +    _trackNotificationEnabled = prefs.getBool(_kTrackNotifKey) ?? false;
+
+               final rawProfile = prefs.getString(_kPhysicalProfileKey);
+               if (rawProfile != null && rawProfile.isNotEmpty) {
+          @@ -257,6 +261,13 @@ class HealthStorageService extends ChangeNotifier {
+               notifyListeners();
+             }
+
+          +  Future<void> setTrackNotificationEnabled(bool enabled) async {
+          +    _trackNotificationEnabled = enabled;
+          +    final prefs = await SharedPreferences.getInstance();
+          +    await prefs.setBool(_kTrackNotifKey, enabled);
+          +    notifyListeners();
+          +  }
+          +
+             Future<void> setPhysicalProfile(UserPhysicalProfile profile) async {
+               _physicalProfile = profile;
+               final prefs = await SharedPreferences.getInstance();
           diff --git a/lib/platform/android_bridge.dart b/lib/platform/android_bridge.dart
           index 8b3d6c1..b64f9fe 100644
           --- a/lib/platform/android_bridge.dart
@@ -386,6 +437,25 @@ jobs:
                  case BcOpcode.userProfile:
                    return 'Atualizar perfil físico';
                  case BcOpcode.distanceUnit:
+          diff --git a/lib/ui/settings_tab.dart b/lib/ui/settings_tab.dart
+          index 3e72717..a72b552 100644
+          --- a/lib/ui/settings_tab.dart
+          +++ b/lib/ui/settings_tab.dart
+          @@ -558,6 +558,14 @@ class _SettingsTabState extends State<SettingsTab> {
+                         value: storage.keepAliveEnabled,
+                         onChanged: (v) => ble.setKeepAliveEnabled(v),
+                       ),
+          +            _SettingsSwitchRow(
+          +              icon: Icons.music_note_rounded,
+          +              iconColor: const Color(0xFFDB2777),
+          +              title: 'Avisar nome da música',
+          +              subtitle: 'Notifica o relógio ao trocar de faixa por ele',
+          +              value: storage.trackNotificationEnabled,
+          +              onChanged: (v) => storage.setTrackNotificationEnabled(v),
+          +            ),
+                     ],
+                   ),
+
           diff --git a/lib/ui/wellness_tab.dart b/lib/ui/wellness_tab.dart
           index 34fa2fc..68c5446 100644
           --- a/lib/ui/wellness_tab.dart
