@@ -24,31 +24,21 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/rl51.patch" <<'RL51_PATCH'
           diff --git a/android/app/src/main/kotlin/dev/openultra/open_ultra/MainActivity.kt b/android/app/src/main/kotlin/dev/openultra/open_ultra/MainActivity.kt
-          index 1bb3072..6724165 100644
+          index 1bb3072..0f746a0 100644
           --- a/android/app/src/main/kotlin/dev/openultra/open_ultra/MainActivity.kt
           +++ b/android/app/src/main/kotlin/dev/openultra/open_ultra/MainActivity.kt
-          @@ -1,14 +1,20 @@
-           package dev.openultra.open_ultra
-
-           import android.Manifest
-          +import android.content.ComponentName
-           import android.content.Context
-           import android.content.Intent
-           import android.content.pm.PackageManager
+          @@ -7,8 +7,10 @@ import android.content.pm.PackageManager
            import android.location.Geocoder
            import android.location.Location
            import android.location.LocationManager
           +import android.media.AudioManager
-          +import android.media.MediaMetadata
-          +import android.media.session.MediaSessionManager
-          +import android.media.session.PlaybackState
            import android.os.Build
            import android.provider.Settings
           +import android.view.KeyEvent
            import androidx.core.content.ContextCompat
            import io.flutter.embedding.android.FlutterActivity
            import io.flutter.embedding.engine.FlutterEngine
-          @@ -47,6 +53,26 @@ class MainActivity : FlutterActivity() {
+          @@ -47,6 +49,24 @@ class MainActivity : FlutterActivity() {
                                result.success(true)
                            }
 
@@ -70,41 +60,11 @@ jobs:
           +                    }
           +                }
           +
-          +                "getNowPlaying" -> result.success(currentTrack())
-          +
                            "isNotificationAccessGranted" -> {
                                result.success(isNotificationListenerEnabled())
                            }
-          @@ -93,6 +119,27 @@ class MainActivity : FlutterActivity() {
-                   })
-               }
-
-          +    /** Título e artista do player ativo (exige acesso a notificações). */
-          +    private fun currentTrack(): Map<String, String>? {
-          +        return try {
-          +            val manager = applicationContext
-          +                .getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
-          +            val sessions = manager.getActiveSessions(
-          +                ComponentName(applicationContext, UltraNotificationListener::class.java)
-          +            )
-          +            val session = sessions.firstOrNull {
-          +                it.playbackState?.state == PlaybackState.STATE_PLAYING
-          +            } ?: sessions.firstOrNull()
-          +            val meta = session?.metadata ?: return null
-          +            hashMapOf(
-          +                "title" to (meta.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""),
-          +                "artist" to (meta.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "")
-          +            )
-          +        } catch (_: SecurityException) {
-          +            null
-          +        }
-          +    }
-          +
-               private fun isNotificationListenerEnabled(): Boolean {
-                   val enabled = Settings.Secure.getString(
-                       contentResolver,
           diff --git a/lib/ble/ultra_ble_service.dart b/lib/ble/ultra_ble_service.dart
-          index 501fa4e..7d21451 100644
+          index 501fa4e..6609c47 100644
           --- a/lib/ble/ultra_ble_service.dart
           +++ b/lib/ble/ultra_ble_service.dart
           @@ -609,9 +609,9 @@ class UltraBleService extends ChangeNotifier {
@@ -153,115 +113,24 @@ jobs:
                }
 
                if (appType == null) return;
-          @@ -697,6 +698,40 @@ class UltraBleService extends ChangeNotifier {
-               } catch (_) {}
-             }
-
-          +  int _musicActionSeq = 0;
-          +
-          +  /// Executa o botão de música e, ao trocar de faixa, avisa o relógio do novo nome.
-          +  Future<void> _handleMusicAction(String action) async {
-          +    if (action == 'playPause' ||
-          +        !(storage?.trackNotificationEnabled ?? false)) {
-          +      await AndroidNativeBridge.sendMediaKey(action);
-          +      return;
-          +    }
-          +    // Só o último toque gera aviso quando o usuário pula várias faixas seguidas.
-          +    final seq = ++_musicActionSeq;
-          +    final before = await AndroidNativeBridge.getNowPlaying();
-          +    await AndroidNativeBridge.sendMediaKey(action);
-          +    for (var i = 0; i < 8; i++) {
-          +      await Future<void>.delayed(const Duration(milliseconds: 600));
-          +      if (seq != _musicActionSeq || !isConnected) return;
-          +      final now = await AndroidNativeBridge.getNowPlaying();
-          +      if (now == null || now == before) continue;
-          +      final text = BcParser.formatNowPlaying(now.title, now.artist);
-          +      if (text.isEmpty) continue;
-          +      if (seq != _musicActionSeq || !isConnected) return;
-          +      try {
-          +        await sendFrame(
-          +          BcParser.buildPushNotification(
-          +            appType: 0x00,
-          +            title: 'Tocando',
-          +            message: text,
-          +          ),
-          +        );
-          +      } catch (_) {}
-          +      return;
-          +    }
-          +  }
-          +
-             /// Tenta reconectar automaticamente ao último relógio salvo (se já estiver pareado/conectado).
-             Future<void> tryAutoReconnect() async {
-               if (kIsWeb || isConnected || _isConnecting) return;
-          @@ -942,6 +977,12 @@ class UltraBleService extends ChangeNotifier {
+          @@ -942,6 +943,12 @@ class UltraBleService extends ChangeNotifier {
                      unawaited(_respondAutoWeatherRequest());
                    }
                    break;
           +      case BcOpcode.musicControl:
           +        final action = BcParser.parseMusicAction(frame);
           +        if (action != null) {
-          +          unawaited(_handleMusicAction(action));
+          +          unawaited(AndroidNativeBridge.sendMediaKey(action));
           +        }
           +        break;
                  case BcOpcode.dailyTotals:
                    _activity = BcParser.parseDailyTotals(frame);
                    _recordAndNotifyHealth();
-          diff --git a/lib/integrations/health_storage.dart b/lib/integrations/health_storage.dart
-          index 09791d7..075fb2c 100644
-          --- a/lib/integrations/health_storage.dart
-          +++ b/lib/integrations/health_storage.dart
-          @@ -110,6 +110,7 @@ class HealthStorageService extends ChangeNotifier {
-             static const _kAutoWeatherKey = 'open_ultra_auto_weather_v1';
-             static const _kUseGpsWeatherKey = 'open_ultra_use_gps_weather_v1';
-             static const _kKeepAliveKey = 'open_ultra_keep_alive_v1';
-          +  static const _kTrackNotifKey = 'open_ultra_track_notif_v1';
-             static const _kPhysicalProfileKey = 'open_ultra_physical_profile_v1';
-             static const _kWatchPrefsKey = 'open_ultra_watch_prefs_v1';
-             static const _kNotifPrefsKey = 'open_ultra_notif_prefs_v1';
-          @@ -123,6 +124,7 @@ class HealthStorageService extends ChangeNotifier {
-             bool _autoWeatherEnabled = true;
-             bool _useGpsWeather = true;
-             bool _keepAliveEnabled = true;
-          +  bool _trackNotificationEnabled = false;
-             UserPhysicalProfile _physicalProfile = const UserPhysicalProfile();
-             WatchPreferences _watchPreferences = const WatchPreferences();
-             NotificationPreferences _notificationPreferences =
-          @@ -137,6 +139,7 @@ class HealthStorageService extends ChangeNotifier {
-             bool get autoWeatherEnabled => _autoWeatherEnabled;
-             bool get useGpsWeather => _useGpsWeather;
-             bool get keepAliveEnabled => _keepAliveEnabled;
-          +  bool get trackNotificationEnabled => _trackNotificationEnabled;
-             UserPhysicalProfile get physicalProfile => _physicalProfile;
-             WatchPreferences get watchPreferences => _watchPreferences;
-             NotificationPreferences get notificationPreferences =>
-          @@ -154,6 +157,7 @@ class HealthStorageService extends ChangeNotifier {
-               _autoWeatherEnabled = prefs.getBool(_kAutoWeatherKey) ?? true;
-               _useGpsWeather = prefs.getBool(_kUseGpsWeatherKey) ?? true;
-               _keepAliveEnabled = prefs.getBool(_kKeepAliveKey) ?? true;
-          +    _trackNotificationEnabled = prefs.getBool(_kTrackNotifKey) ?? false;
-
-               final rawProfile = prefs.getString(_kPhysicalProfileKey);
-               if (rawProfile != null && rawProfile.isNotEmpty) {
-          @@ -257,6 +261,13 @@ class HealthStorageService extends ChangeNotifier {
-               notifyListeners();
-             }
-
-          +  Future<void> setTrackNotificationEnabled(bool enabled) async {
-          +    _trackNotificationEnabled = enabled;
-          +    final prefs = await SharedPreferences.getInstance();
-          +    await prefs.setBool(_kTrackNotifKey, enabled);
-          +    notifyListeners();
-          +  }
-          +
-             Future<void> setPhysicalProfile(UserPhysicalProfile profile) async {
-               _physicalProfile = profile;
-               final prefs = await SharedPreferences.getInstance();
           diff --git a/lib/platform/android_bridge.dart b/lib/platform/android_bridge.dart
-          index 8b3d6c1..b64f9fe 100644
+          index 8b3d6c1..f528086 100644
           --- a/lib/platform/android_bridge.dart
           +++ b/lib/platform/android_bridge.dart
-          @@ -77,6 +77,31 @@ abstract final class AndroidNativeBridge {
+          @@ -77,6 +77,14 @@ abstract final class AndroidNativeBridge {
                } catch (_) {}
              }
 
@@ -271,23 +140,6 @@ jobs:
           +    try {
           +      await _method.invokeMethod<void>('sendMediaKey', {'action': action});
           +    } catch (_) {}
-          +  }
-          +
-          +  /// Faixa atual do player ativo; `null` sem acesso a notificações ou sem player.
-          +  static Future<({String title, String artist})?> getNowPlaying() async {
-          +    if (!isAndroid) return null;
-          +    try {
-          +      final raw = await _method.invokeMethod<Map<Object?, Object?>>(
-          +        'getNowPlaying',
-          +      );
-          +      if (raw == null) return null;
-          +      return (
-          +        title: (raw['title'] as String?) ?? '',
-          +        artist: (raw['artist'] as String?) ?? '',
-          +      );
-          +    } catch (_) {
-          +      return null;
-          +    }
           +  }
           +
              static Future<bool> isNotificationAccessGranted() async {
@@ -315,7 +167,7 @@ jobs:
              static const int dailyTotals = 0x69;
              static const int bloodPressureSeries = 0x6B;
           diff --git a/lib/protocol/bc_parser.dart b/lib/protocol/bc_parser.dart
-          index 216b10e..bdcc3e2 100644
+          index 216b10e..212ecf9 100644
           --- a/lib/protocol/bc_parser.dart
           +++ b/lib/protocol/bc_parser.dart
           @@ -60,7 +60,7 @@ abstract final class BcParser {
@@ -336,7 +188,7 @@ jobs:
                return DailyActivityTotals(
                  steps: steps,
                  caloriesKcal: (calRaw / 10.0),
-          @@ -78,6 +78,31 @@ abstract final class BcParser {
+          @@ -78,6 +78,22 @@ abstract final class BcParser {
                );
              }
 
@@ -356,19 +208,10 @@ jobs:
           +    };
           +  }
           +
-          +  /// Texto da notificação de faixa ("Título - Artista"), limitado a 120 bytes
-          +  /// UTF-8 sem partir caracteres. Vazio se não houver título.
-          +  static String formatNowPlaying(String title, String artist) {
-          +    final t = title.trim();
-          +    final a = artist.trim();
-          +    if (t.isEmpty) return '';
-          +    return _cutUtf8(a.isEmpty ? t : '$t - $a', 120);
-          +  }
-          +
              /// `0x51`: Notificação em tempo real de atividade (16 bytes: 4 × uint32 LE).
              static DailyActivityTotals? parseRealtimeActivity(
                BcFrame frame, {
-          @@ -251,25 +276,51 @@ abstract final class BcParser {
+          @@ -251,25 +267,51 @@ abstract final class BcParser {
                );
              }
 
@@ -428,7 +271,7 @@ jobs:
              /// `0x43`: Sincroniza data/hora local no relógio (`uint32 LE`).
              static BcFrame buildSyncTime(DateTime localTime) {
                // No protocolo observado (`BC430204 9C57266B 84`), o relógio recebe Unix epoch ajustado pelo offset local.
-          @@ -528,6 +579,8 @@ abstract final class BcParser {
+          @@ -528,6 +570,8 @@ abstract final class BcParser {
                    return frame.direction == BcDirection.notify
                        ? 'Firmware: ${parseFirmwareVersion(frame)}'
                        : 'Consultar firmware';
@@ -437,25 +280,6 @@ jobs:
                  case BcOpcode.userProfile:
                    return 'Atualizar perfil físico';
                  case BcOpcode.distanceUnit:
-          diff --git a/lib/ui/settings_tab.dart b/lib/ui/settings_tab.dart
-          index 3e72717..a72b552 100644
-          --- a/lib/ui/settings_tab.dart
-          +++ b/lib/ui/settings_tab.dart
-          @@ -558,6 +558,14 @@ class _SettingsTabState extends State<SettingsTab> {
-                         value: storage.keepAliveEnabled,
-                         onChanged: (v) => ble.setKeepAliveEnabled(v),
-                       ),
-          +            _SettingsSwitchRow(
-          +              icon: Icons.music_note_rounded,
-          +              iconColor: const Color(0xFFDB2777),
-          +              title: 'Avisar nome da música',
-          +              subtitle: 'Notifica o relógio ao trocar de faixa por ele',
-          +              value: storage.trackNotificationEnabled,
-          +              onChanged: (v) => storage.setTrackNotificationEnabled(v),
-          +            ),
-                     ],
-                   ),
-
           diff --git a/lib/ui/wellness_tab.dart b/lib/ui/wellness_tab.dart
           index 34fa2fc..68c5446 100644
           --- a/lib/ui/wellness_tab.dart
@@ -470,10 +294,10 @@ jobs:
                    message: item.name,
                  ),
           diff --git a/test/bc_protocol_test.dart b/test/bc_protocol_test.dart
-          index a3d4461..44c3e62 100644
+          index a3d4461..8c18d66 100644
           --- a/test/bc_protocol_test.dart
           +++ b/test/bc_protocol_test.dart
-          @@ -32,6 +32,47 @@ void main() {
+          @@ -32,6 +32,39 @@ void main() {
                  expect(b.isCharging, isFalse);
                });
 
@@ -500,14 +324,6 @@ jobs:
           +      );
           +      expect(long.payload.length, 3 + 60 + 2 + 120);
           +      expect(BcFrame.tryParse(long.toBytes()), isNotNull);
-          +    });
-          +
-          +    test('RL-51: texto da faixa para a notificação', () {
-          +      expect(BcParser.formatNowPlaying('All Caps', 'Madvillain'),
-          +          'All Caps - Madvillain');
-          +      expect(BcParser.formatNowPlaying(' Construção ', ''), 'Construção');
-          +      expect(BcParser.formatNowPlaying('', 'Artista'), '');
-          +      expect(BcParser.formatNowPlaying('a' * 119 + 'é', ''), 'a' * 119);
           +    });
           +
           +    test('RL-51: totais do dia (0x69) com byte extra após a FC', () {
