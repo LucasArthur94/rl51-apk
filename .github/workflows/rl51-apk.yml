@@ -104,10 +104,56 @@ jobs:
                    val enabled = Settings.Secure.getString(
                        contentResolver,
           diff --git a/lib/ble/ultra_ble_service.dart b/lib/ble/ultra_ble_service.dart
-          index 501fa4e..794b762 100644
+          index 501fa4e..82d6ddc 100644
           --- a/lib/ble/ultra_ble_service.dart
           +++ b/lib/ble/ultra_ble_service.dart
-          @@ -697,6 +697,39 @@ class UltraBleService extends ChangeNotifier {
+          @@ -609,9 +609,9 @@ class UltraBleService extends ChangeNotifier {
+               if (!isConnected) return;
+               await sendFrame(
+                 BcParser.buildPushNotification(
+          -        appType: 0x04,
+          +        appType: 0x0B,
+                   title: 'Open Ultra',
+          -        message: 'Alerta conectado ao seu Ultra5',
+          +        message: 'Alerta conectado ao seu relógio',
+                 ),
+               );
+             }
+          @@ -652,25 +652,26 @@ class UltraBleService extends ChangeNotifier {
+               final pkg = n.packageName.toLowerCase();
+               int? appType;
+               if (pkg.contains('whatsapp')) {
+          -      if (prefs.whatsapp) appType = 0x04;
+          +      if (prefs.whatsapp) appType = 0x0B;
+               } else if (pkg.contains('dialer') ||
+                   pkg.contains('telecom') ||
+                   n.category == 'call') {
+          -      if (prefs.calls) appType = 0x01;
+          +      // 0x01 abre a tela de chamada; aqui só chegam avisos, então usa perdida/genérico.
+          +      if (prefs.calls) appType = n.category == 'call' ? 0x00 : 0x02;
+               } else if (pkg.contains('mms') ||
+                   pkg.contains('messaging') ||
+                   pkg.contains('sms')) {
+          -      if (prefs.sms) appType = 0x02;
+          +      if (prefs.sms) appType = 0x03;
+               } else if (pkg.contains('telegram')) {
+          -      if (prefs.telegram) appType = 0x07;
+          +      if (prefs.telegram) appType = 0x00;
+               } else if (pkg.contains('instagram')) {
+          -      if (prefs.instagram) appType = 0x05;
+          +      if (prefs.instagram) appType = 0x00;
+               } else if (pkg.contains('gmail') ||
+                   pkg.contains('mail') ||
+                   pkg.contains('outlook')) {
+          -      if (prefs.email) appType = 0x08;
+          +      if (prefs.email) appType = 0x00;
+               } else if (prefs.otherApps) {
+          -      appType = 0x09;
+          +      appType = 0x00;
+               }
+
+               if (appType == null) return;
+          @@ -697,6 +698,39 @@ class UltraBleService extends ChangeNotifier {
                } catch (_) {}
              }
 
@@ -134,8 +180,8 @@ jobs:
           +      try {
           +        await sendFrame(
           +          BcParser.buildPushNotification(
-          +            appType: 0x09,
-          +            title: '',
+          +            appType: 0x00,
+          +            title: 'Tocando',
           +            message: text,
           +          ),
           +        );
@@ -147,7 +193,7 @@ jobs:
              /// Tenta reconectar automaticamente ao último relógio salvo (se já estiver pareado/conectado).
              Future<void> tryAutoReconnect() async {
                if (kIsWeb || isConnected || _isConnecting) return;
-          @@ -942,6 +975,12 @@ class UltraBleService extends ChangeNotifier {
+          @@ -942,6 +976,12 @@ class UltraBleService extends ChangeNotifier {
                      unawaited(_respondAutoWeatherRequest());
                    }
                    break;
@@ -197,9 +243,18 @@ jobs:
                if (!isAndroid) return false;
                try {
           diff --git a/lib/protocol/bc_frame.dart b/lib/protocol/bc_frame.dart
-          index f4ec824..b608f90 100644
+          index f4ec824..d1473d6 100644
           --- a/lib/protocol/bc_frame.dart
           +++ b/lib/protocol/bc_frame.dart
+          @@ -21,7 +21,7 @@ abstract final class BcOpcode {
+             static const int battery = 0x48;
+             static const int stepGoal = 0x49;
+             static const int steps30Min = 0x4A;
+          -  static const int pushNotification = 0x4C;
+          +  static const int pushNotification = 0x0B; // 0x4C não exibe nada no RL-51
+             static const int deviceSettings = 0x4E;
+             static const int sleepHistory = 0x4F;
+             static const int realtimeActivity = 0x51;
           @@ -30,6 +30,7 @@ abstract final class BcOpcode {
              static const int alarms = 0x5A;
              static const int heartRateSeries = 0x5F;
@@ -209,7 +264,7 @@ jobs:
              static const int dailyTotals = 0x69;
              static const int bloodPressureSeries = 0x6B;
           diff --git a/lib/protocol/bc_parser.dart b/lib/protocol/bc_parser.dart
-          index 216b10e..6ae3db8 100644
+          index 216b10e..bdcc3e2 100644
           --- a/lib/protocol/bc_parser.dart
           +++ b/lib/protocol/bc_parser.dart
           @@ -60,7 +60,7 @@ abstract final class BcParser {
@@ -230,7 +285,7 @@ jobs:
                return DailyActivityTotals(
                  steps: steps,
                  caloriesKcal: (calRaw / 10.0),
-          @@ -78,6 +78,40 @@ abstract final class BcParser {
+          @@ -78,6 +78,31 @@ abstract final class BcParser {
                );
              }
 
@@ -256,22 +311,73 @@ jobs:
           +    final t = title.trim();
           +    final a = artist.trim();
           +    if (t.isEmpty) return '';
-          +    final full = a.isEmpty ? t : '$t - $a';
-          +    final out = StringBuffer();
-          +    var bytes = 0;
-          +    for (final rune in full.runes) {
-          +      final ch = String.fromCharCode(rune);
-          +      bytes += utf8.encode(ch).length;
-          +      if (bytes > 120) break;
-          +      out.write(ch);
-          +    }
-          +    return out.toString();
+          +    return _cutUtf8(a.isEmpty ? t : '$t - $a', 120);
           +  }
           +
              /// `0x51`: Notificação em tempo real de atividade (16 bytes: 4 × uint32 LE).
              static DailyActivityTotals? parseRealtimeActivity(
                BcFrame frame, {
-          @@ -528,6 +562,8 @@ abstract final class BcParser {
+          @@ -251,25 +276,51 @@ abstract final class BcParser {
+               );
+             }
+
+          -  /// `0x4C`: Envia notificação de aplicativo ao relógio (tipo + título + mensagem UTF-8).
+          +  /// `0x0B`: Envia notificação ao relógio (confirmado no RL-51, NJ-A-LNK-2.0.1).
+          +  /// Payload: [ícone, bytes do título, bytes do texto, "Título: ", texto] em UTF-8.
+          +  /// Formato documentado em github.com/The-Omid/Watchinese (docs/06-njy-protocol.md).
+             static BcFrame buildPushNotification({
+               required int appType,
+               required String title,
+               required String message,
+             }) {
+          -    final cleanTitle = title.trim();
+          -    final cleanMsg = message.trim();
+          -    final combined = cleanTitle.isNotEmpty && cleanMsg.isNotEmpty
+          -        ? '$cleanTitle: $cleanMsg'
+          -        : (cleanMsg.isNotEmpty ? cleanMsg : cleanTitle);
+          -    final textBytes = utf8.encode(combined).take(120).toList();
+          +    var t = _cutUtf8(title.trim(), 60);
+          +    var m = _cutUtf8(message.trim(), 120);
+          +    // O relógio descarta avisos sem texto: usa o título no lugar.
+          +    if (m.isEmpty) {
+          +      m = t;
+          +      t = '';
+          +    }
+          +    final titleBytes = utf8.encode(t);
+          +    final msgBytes = utf8.encode(m);
+               return BcFrame.build(
+                 cmd: BcOpcode.pushNotification,
+                 direction: BcDirection.write,
+          -      payload: [appType & 0xFF, ...textBytes],
+          +      payload: [
+          +        appType & 0xFF,
+          +        titleBytes.length,
+          +        msgBytes.length,
+          +        ...titleBytes,
+          +        0x3A, // ':'
+          +        0x20, // ' '
+          +        ...msgBytes,
+          +      ],
+               );
+             }
+
+          +  /// Limita o texto a [max] bytes UTF-8 sem partir caracteres.
+          +  static String _cutUtf8(String text, int max) {
+          +    final out = StringBuffer();
+          +    var bytes = 0;
+          +    for (final rune in text.runes) {
+          +      final ch = String.fromCharCode(rune);
+          +      bytes += utf8.encode(ch).length;
+          +      if (bytes > max) break;
+          +      out.write(ch);
+          +    }
+          +    return out.toString();
+          +  }
+          +
+             /// `0x43`: Sincroniza data/hora local no relógio (`uint32 LE`).
+             static BcFrame buildSyncTime(DateTime localTime) {
+               // No protocolo observado (`BC430204 9C57266B 84`), o relógio recebe Unix epoch ajustado pelo offset local.
+          @@ -528,6 +579,8 @@ abstract final class BcParser {
                    return frame.direction == BcDirection.notify
                        ? 'Firmware: ${parseFirmwareVersion(frame)}'
                        : 'Consultar firmware';
@@ -280,11 +386,24 @@ jobs:
                  case BcOpcode.userProfile:
                    return 'Atualizar perfil físico';
                  case BcOpcode.distanceUnit:
+          diff --git a/lib/ui/wellness_tab.dart b/lib/ui/wellness_tab.dart
+          index 34fa2fc..68c5446 100644
+          --- a/lib/ui/wellness_tab.dart
+          +++ b/lib/ui/wellness_tab.dart
+          @@ -127,7 +127,7 @@ class _WellnessTabState extends State<WellnessTab> {
+               }
+               await widget.ble.sendFrame(
+                 BcParser.buildPushNotification(
+          -        appType: 0x01,
+          +        appType: 0x00,
+                   title: 'Oração • ${item.formatted}',
+                   message: item.name,
+                 ),
           diff --git a/test/bc_protocol_test.dart b/test/bc_protocol_test.dart
-          index a3d4461..e4c9f58 100644
+          index a3d4461..44c3e62 100644
           --- a/test/bc_protocol_test.dart
           +++ b/test/bc_protocol_test.dart
-          @@ -32,6 +32,31 @@ void main() {
+          @@ -32,6 +32,47 @@ void main() {
                  expect(b.isCharging, isFalse);
                });
 
@@ -295,6 +414,22 @@ jobs:
           +      expect(action('BC6503010303'), 'next');
           +      expect(action('BC6503010404'), 'previous');
           +      expect(action('BC6503010909'), isNull);
+          +    });
+          +
+          +    test('RL-51: notificação (0x0B) igual ao frame exibido no relógio', () {
+          +      final f = BcParser.buildPushNotification(
+          +        appType: 0x0B,
+          +        title: 'TESTE',
+          +        message: 'Ola Lucas',
+          +      );
+          +      expect(f.toHex(), 'BC0B02130B050954455354453A204F6C61204C756361732C');
+          +      final long = BcParser.buildPushNotification(
+          +        appType: 0x00,
+          +        title: 'é' * 100,
+          +        message: '🎵' * 100,
+          +      );
+          +      expect(long.payload.length, 3 + 60 + 2 + 120);
+          +      expect(BcFrame.tryParse(long.toBytes()), isNotNull);
           +    });
           +
           +    test('RL-51: texto da faixa para a notificação', () {
