@@ -186,10 +186,196 @@ jobs:
 
                    val payload = hashMapOf<String, Any>(
           diff --git a/lib/ble/ultra_ble_service.dart b/lib/ble/ultra_ble_service.dart
-          index 501fa4e..6bd7a6d 100644
+          index 501fa4e..a197348 100644
           --- a/lib/ble/ultra_ble_service.dart
           +++ b/lib/ble/ultra_ble_service.dart
-          @@ -609,9 +609,9 @@ class UltraBleService extends ChangeNotifier {
+          @@ -87,6 +87,25 @@ class UltraBleService extends ChangeNotifier {
+             bool _isSyncingWeather = false;
+             String? _lastWeatherError;
+             Timer? _weatherTimer;
+          +  Timer? _heartbeatTimer;
+          +  Timer? _reconnectTimer;
+          +  StreamSubscription<BluetoothAdapterState>? _adapterSub;
+          +  bool _adapterWasOff = false;
+          +
+          +  /// Relógio a recuperar após uma queda; `null` quando não há reconexão pendente.
+          +  BluetoothDevice? _reconnectDevice;
+          +  int _reconnectAttempt = 0;
+          +
+          +  /// Sinal de vida enviado pelo app oficial (documentado em pedrohsipriano/hub-saude).
+          +  static const List<int> heartbeatBytes = [
+          +    0xAA, 0x21, 0x00, 0x00, 0xF0, 0xF0, 0xF0, 0xF0, //
+          +  ];
+          +  static const _reconnectDelays = [5, 15, 30, 60, 120, 300, 600];
+          +
+          +  static Duration reconnectDelay(int attempt) => Duration(
+          +        seconds: _reconnectDelays[
+          +            attempt.clamp(0, _reconnectDelays.length - 1)],
+          +      );
+
+             StreamSubscription<List<ScanResult>>? _scanSub;
+             StreamSubscription<bool>? _isScanningSub;
+          @@ -281,8 +300,13 @@ class UltraBleService extends ChangeNotifier {
+               } catch (_) {}
+             }
+
+          -  Future<void> connect(BluetoothDevice device) async {
+          -    if (!await ensurePermissions()) return;
+          +  Future<void> connect(BluetoothDevice device, {bool auto = false}) async {
+          +    if (auto) {
+          +      if (_isConnecting) return;
+          +    } else {
+          +      _cancelReconnect();
+          +      if (!await ensurePermissions()) return;
+          +    }
+               await stopScan();
+
+               _isConnecting = true;
+          @@ -340,6 +364,8 @@ class UltraBleService extends ChangeNotifier {
+                 _notifySub = _notifyChar!.onValueReceived.listen(_onRawNotification);
+
+                 _isConnecting = false;
+          +      _cancelReconnect();
+          +      _startHeartbeat();
+                 await storage?.setLastConnectedMac(device.remoteId.str);
+                 notifyListeners();
+
+          @@ -362,12 +388,15 @@ class UltraBleService extends ChangeNotifier {
+                   );
+                 }
+               } catch (e) {
+          -      _lastError = _friendlyBleError(
+          -        'Falha ao conectar em ${device.platformName}',
+          -        e,
+          -      );
+          +      if (!auto) {
+          +        _lastError = _friendlyBleError(
+          +          'Falha ao conectar em ${device.platformName}',
+          +          e,
+          +        );
+          +      }
+                 _isConnecting = false;
+                 await disconnect(silent: true);
+          +      if (auto) _scheduleReconnect(device);
+                 notifyListeners();
+               }
+             }
+          @@ -423,9 +452,13 @@ class UltraBleService extends ChangeNotifier {
+             }
+
+             Future<void> disconnect({bool silent = false}) async {
+          +    // Desconexão pedida pelo usuário: não tenta voltar sozinho.
+          +    if (!silent) _cancelReconnect();
+               _stopAutoWeatherLoop();
+               _stopNotificationForwarder();
+          -    await AndroidNativeBridge.stopKeepAlive();
+          +    _stopHeartbeat();
+          +    // Em segundo plano o Android não deixa religar o serviço; mantém durante a reconexão.
+          +    if (_reconnectDevice == null) await AndroidNativeBridge.stopKeepAlive();
+               await _notifySub?.cancel();
+               _notifySub = null;
+               await _connSub?.cancel();
+          @@ -445,10 +478,98 @@ class UltraBleService extends ChangeNotifier {
+               }
+             }
+
+          +  void _startHeartbeat() {
+          +    _heartbeatTimer?.cancel();
+          +    _heartbeatTimer = Timer.periodic(const Duration(seconds: 60), (_) async {
+          +      final c = _writeChar;
+          +      if (c == null) return;
+          +      try {
+          +        await c.write(
+          +          heartbeatBytes,
+          +          withoutResponse: c.properties.writeWithoutResponse,
+          +        );
+          +      } catch (_) {}
+          +    });
+          +  }
+          +
+          +  void _stopHeartbeat() {
+          +    _heartbeatTimer?.cancel();
+          +    _heartbeatTimer = null;
+          +  }
+          +
+          +  void _cancelReconnect() {
+          +    _reconnectTimer?.cancel();
+          +    _reconnectTimer = null;
+          +    _reconnectDevice = null;
+          +    _reconnectAttempt = 0;
+          +    unawaited(_adapterSub?.cancel());
+          +    _adapterSub = null;
+          +    _adapterWasOff = false;
+          +  }
+          +
+          +  void _scheduleReconnect(BluetoothDevice device) {
+          +    if (!(storage?.keepAliveEnabled ?? true)) {
+          +      _cancelReconnect();
+          +      unawaited(AndroidNativeBridge.stopKeepAlive());
+          +      return;
+          +    }
+          +    _reconnectDevice = device;
+          +    _reconnectTimer?.cancel();
+          +    _reconnectTimer = Timer(reconnectDelay(_reconnectAttempt), () {
+          +      _reconnectAttempt++;
+          +      _attemptReconnect();
+          +    });
+          +    // Se o Bluetooth foi desligado, tenta assim que ele voltar.
+          +    _adapterSub ??= FlutterBluePlus.adapterState.listen((state) {
+          +      if (state == BluetoothAdapterState.off) {
+          +        _adapterWasOff = true;
+          +      } else if (state == BluetoothAdapterState.on && _adapterWasOff) {
+          +        _adapterWasOff = false;
+          +        reconnectNow();
+          +      }
+          +    });
+          +  }
+          +
+          +  void _attemptReconnect() {
+          +    final device = _reconnectDevice;
+          +    if (device == null || isConnected) return;
+          +    if (_isConnecting) {
+          +      _scheduleReconnect(device);
+          +      return;
+          +    }
+          +    unawaited(connect(device, auto: true));
+          +  }
+          +
+          +  /// Antecipa a próxima tentativa (app reaberto ou Bluetooth religado).
+          +  void reconnectNow() {
+          +    if (_reconnectDevice == null || isConnected || _isConnecting) return;
+          +    _reconnectTimer?.cancel();
+          +    _reconnectAttempt = 0;
+          +    _attemptReconnect();
+          +  }
+          +
+             void _handleDisconnected() {
+          +    final lost = _connectedDevice;
+               _stopAutoWeatherLoop();
+               _stopNotificationForwarder();
+          -    unawaited(AndroidNativeBridge.stopKeepAlive());
+          +    _stopHeartbeat();
+          +    _callScreenShown = false;
+          +    unawaited(_notifySub?.cancel());
+          +    _notifySub = null;
+          +    unawaited(_connSub?.cancel());
+          +    _connSub = null;
+          +    if (lost != null) {
+          +      _scheduleReconnect(lost);
+          +      if (_reconnectDevice != null) {
+          +        final name = lost.platformName.isNotEmpty ? lost.platformName : 'Relógio';
+          +        unawaited(
+          +          AndroidNativeBridge.startKeepAlive(
+          +            title: '$name desconectado',
+          +            text: 'Tentando reconectar automaticamente',
+          +          ),
+          +        );
+          +      }
+          +    }
+               _connectedDevice = null;
+               _writeChar = null;
+               _notifyChar = null;
+          @@ -609,16 +730,22 @@ class UltraBleService extends ChangeNotifier {
                if (!isConnected) return;
                await sendFrame(
                  BcParser.buildPushNotification(
@@ -201,7 +387,21 @@ jobs:
                  ),
                );
              }
-          @@ -644,33 +644,55 @@ class UltraBleService extends ChangeNotifier {
+
+             Future<void> setKeepAliveEnabled(bool enabled) async {
+               await storage?.setKeepAliveEnabled(enabled);
+          -    if (!isConnected) return;
+          +    if (!isConnected) {
+          +      if (!enabled) {
+          +        _cancelReconnect();
+          +        await AndroidNativeBridge.stopKeepAlive();
+          +      }
+          +      return;
+          +    }
+               if (enabled) {
+                 final name = _connectedDevice?.platformName.isNotEmpty == true
+                     ? _connectedDevice!.platformName
+          @@ -644,33 +771,55 @@ class UltraBleService extends ChangeNotifier {
                _phoneNotifSub = null;
              }
 
@@ -264,7 +464,18 @@ jobs:
                }
 
                if (appType == null) return;
-          @@ -942,6 +964,12 @@ class UltraBleService extends ChangeNotifier {
+          @@ -710,6 +859,10 @@ class UltraBleService extends ChangeNotifier {
+                   return;
+                 }
+               }
+          +    // Relógio sem pareamento BLE não aparece nas listas: tenta pelo endereço salvo.
+          +    if (Platform.isAndroid) {
+          +      await connect(BluetoothDevice.fromId(lastMac), auto: true);
+          +    }
+             }
+
+             void _startAutoWeatherLoop() {
+          @@ -942,6 +1095,12 @@ class UltraBleService extends ChangeNotifier {
                      unawaited(_respondAutoWeatherRequest());
                    }
                    break;
@@ -277,6 +488,27 @@ jobs:
                  case BcOpcode.dailyTotals:
                    _activity = BcParser.parseDailyTotals(frame);
                    _recordAndNotifyHealth();
+          @@ -1061,6 +1220,8 @@ class UltraBleService extends ChangeNotifier {
+
+             @override
+             void dispose() {
+          +    _cancelReconnect();
+          +    _stopHeartbeat();
+               _stopAutoWeatherLoop();
+               _stopNotificationForwarder();
+               _scanSub?.cancel();
+          diff --git a/lib/main.dart b/lib/main.dart
+          index bab37e0..cb0a8e8 100644
+          --- a/lib/main.dart
+          +++ b/lib/main.dart
+          @@ -70,6 +70,7 @@ class _OpenUltraAppState extends State<OpenUltraApp>
+
+             @override
+             void didChangeAppLifecycleState(AppLifecycleState state) {
+          +    if (state == AppLifecycleState.resumed) _ble.reconnectNow();
+               if (state == AppLifecycleState.resumed &&
+                   _webhookSync.isConfigured &&
+                   _webhookSync.autoSyncEnabled) {
           diff --git a/lib/platform/android_bridge.dart b/lib/platform/android_bridge.dart
           index 8b3d6c1..2551e74 100644
           --- a/lib/platform/android_bridge.dart
@@ -493,10 +725,18 @@ jobs:
                    message: item.name,
                  ),
           diff --git a/test/bc_protocol_test.dart b/test/bc_protocol_test.dart
-          index a3d4461..200d5e2 100644
+          index a3d4461..bd65a21 100644
           --- a/test/bc_protocol_test.dart
           +++ b/test/bc_protocol_test.dart
-          @@ -32,6 +32,45 @@ void main() {
+          @@ -1,6 +1,7 @@
+           import 'dart:typed_data';
+
+           import 'package:flutter_test/flutter_test.dart';
+          +import 'package:open_ultra/ble/ultra_ble_service.dart';
+           import 'package:open_ultra/protocol/bc_frame.dart';
+           import 'package:open_ultra/protocol/bc_parser.dart';
+           import 'package:open_ultra/protocol/bcsdial.dart';
+          @@ -32,6 +33,52 @@ void main() {
                  expect(b.isCharging, isFalse);
                });
 
@@ -523,6 +763,13 @@ jobs:
           +      );
           +      expect(long.payload.length, 3 + 60 + 2 + 120);
           +      expect(BcFrame.tryParse(long.toBytes()), isNotNull);
+          +    });
+          +
+          +    test('espera entre reconexões cresce e tem limite', () {
+          +      expect(UltraBleService.reconnectDelay(0).inSeconds, 5);
+          +      expect(UltraBleService.reconnectDelay(3).inSeconds, 60);
+          +      expect(UltraBleService.reconnectDelay(99).inSeconds, 600);
+          +      expect(UltraBleService.heartbeatBytes.length, 8);
           +    });
           +
           +    test('RL-51: abrir e fechar a tela de chamada', () {
