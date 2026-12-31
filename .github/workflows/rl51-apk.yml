@@ -600,7 +600,7 @@ jobs:
 
                    val payload = hashMapOf<String, Any>(
           diff --git a/lib/ble/ultra_ble_service.dart b/lib/ble/ultra_ble_service.dart
-          index 501fa4e..9acbd54 100644
+          index 501fa4e..6a4c5c6 100644
           --- a/lib/ble/ultra_ble_service.dart
           +++ b/lib/ble/ultra_ble_service.dart
           @@ -87,6 +87,25 @@ class UltraBleService extends ChangeNotifier {
@@ -800,7 +800,15 @@ jobs:
                _connectedDevice = null;
                _writeChar = null;
                _notifyChar = null;
-          @@ -559,6 +684,34 @@ class UltraBleService extends ChangeNotifier {
+          @@ -515,6 +640,7 @@ class UltraBleService extends ChangeNotifier {
+                 BcFrame.query(BcOpcode.sleepHistory, payload: const [0x03]),
+                 BcFrame.query(BcOpcode.deviceSettings),
+                 BcParser.buildReadAlarms(),
+          +      BcFrame.query(BcOpcode.workoutRecord),
+               ];
+
+               try {
+          @@ -559,6 +685,58 @@ class UltraBleService extends ChangeNotifier {
                await sendFrame(BcParser.buildWeatherForecast7Days(days));
              }
 
@@ -816,26 +824,50 @@ jobs:
           +    return true;
           +  }
           +
-          +  Future<bool> applyReminder(WatchReminder r, {required bool water}) async {
+          +  Future<bool> _trySend(BcFrame frame) async {
           +    if (!isConnected) return false;
           +    try {
-          +      await sendFrame(
-          +        BcParser.buildReminder(
-          +          water ? BcOpcode.waterReminder : BcOpcode.sedentaryReminder,
-          +          r,
-          +        ),
-          +      );
+          +      await sendFrame(frame);
+          +      return true;
           +    } catch (_) {
           +      return false;
           +    }
-          +    await storage?.setReminder(r, water: water);
+          +  }
+          +
+          +  Future<bool> applyReminder(ReminderKind kind, WatchReminder r) async {
+          +    final frame = switch (kind) {
+          +      ReminderKind.water => BcParser.buildReminder(BcOpcode.waterReminder, r),
+          +      ReminderKind.sedentary =>
+          +        BcParser.buildReminder(BcOpcode.sedentaryReminder, r),
+          +      ReminderKind.quiet => BcParser.buildDoNotDisturb(r),
+          +    };
+          +    if (!await _trySend(frame)) return false;
+          +    await storage?.setReminder(kind, r);
           +    return true;
           +  }
+          +
+          +  Future<bool> sendCycle({
+          +    required bool enabled,
+          +    required DateTime lastStart,
+          +    required int cycleDays,
+          +    required int periodDays,
+          +  }) =>
+          +      _trySend(
+          +        BcParser.buildCycle(
+          +          enabled: enabled,
+          +          lastStart: lastStart,
+          +          cycleDays: cycleDays,
+          +          periodDays: periodDays,
+          +        ),
+          +      );
+          +
+          +  Future<bool> requestWorkouts() =>
+          +      _trySend(BcFrame.query(BcOpcode.workoutRecord));
           +
              Future<void> toggleFindWatch() async {
                if (!isConnected) return;
                final next = !_isFindingWatch;
-          @@ -609,16 +762,22 @@ class UltraBleService extends ChangeNotifier {
+          @@ -609,16 +787,22 @@ class UltraBleService extends ChangeNotifier {
                if (!isConnected) return;
                await sendFrame(
                  BcParser.buildPushNotification(
@@ -861,7 +893,7 @@ jobs:
                if (enabled) {
                  final name = _connectedDevice?.platformName.isNotEmpty == true
                      ? _connectedDevice!.platformName
-          @@ -644,33 +803,55 @@ class UltraBleService extends ChangeNotifier {
+          @@ -644,33 +828,55 @@ class UltraBleService extends ChangeNotifier {
                _phoneNotifSub = null;
              }
 
@@ -924,7 +956,7 @@ jobs:
                }
 
                if (appType == null) return;
-          @@ -706,10 +887,14 @@ class UltraBleService extends ChangeNotifier {
+          @@ -706,10 +912,14 @@ class UltraBleService extends ChangeNotifier {
                final candidates = [..._systemDevices, ..._bondedDevices];
                for (final d in candidates) {
                  if (d.remoteId.str.toUpperCase() == lastMac.toUpperCase()) {
@@ -940,10 +972,14 @@ jobs:
              }
 
              void _startAutoWeatherLoop() {
-          @@ -942,6 +1127,18 @@ class UltraBleService extends ChangeNotifier {
+          @@ -942,6 +1152,22 @@ class UltraBleService extends ChangeNotifier {
                      unawaited(_respondAutoWeatherRequest());
                    }
                    break;
+          +      case BcOpcode.workoutRecord:
+          +        final workout = BcParser.parseWorkout(frame);
+          +        if (workout != null) unawaited(storage?.addWorkout(workout));
+          +        break;
           +      case BcOpcode.findPhone:
           +        final ring = BcParser.parseFindPhone(frame);
           +        if (ring != null) {
@@ -959,7 +995,7 @@ jobs:
                  case BcOpcode.dailyTotals:
                    _activity = BcParser.parseDailyTotals(frame);
                    _recordAndNotifyHealth();
-          @@ -1061,6 +1258,8 @@ class UltraBleService extends ChangeNotifier {
+          @@ -1061,6 +1287,8 @@ class UltraBleService extends ChangeNotifier {
 
              @override
              void dispose() {
@@ -969,57 +1005,74 @@ jobs:
                _stopNotificationForwarder();
                _scanSub?.cancel();
           diff --git a/lib/integrations/health_storage.dart b/lib/integrations/health_storage.dart
-          index 09791d7..2a63cd0 100644
+          index 09791d7..32221ee 100644
           --- a/lib/integrations/health_storage.dart
           +++ b/lib/integrations/health_storage.dart
-          @@ -111,6 +111,9 @@ class HealthStorageService extends ChangeNotifier {
+          @@ -111,6 +111,11 @@ class HealthStorageService extends ChangeNotifier {
              static const _kUseGpsWeatherKey = 'open_ultra_use_gps_weather_v1';
              static const _kKeepAliveKey = 'open_ultra_keep_alive_v1';
              static const _kPhysicalProfileKey = 'open_ultra_physical_profile_v1';
           +  static const _kWristKey = 'open_ultra_raise_wrist_v1';
           +  static const _kWaterKey = 'open_ultra_water_v1';
+          +  static const _kQuietKey = 'open_ultra_quiet_v1';
+          +  static const _kWorkoutsKey = 'open_ultra_workouts_v1';
           +  static const _kSedentaryKey = 'open_ultra_sedentary_v1';
              static const _kWatchPrefsKey = 'open_ultra_watch_prefs_v1';
              static const _kNotifPrefsKey = 'open_ultra_notif_prefs_v1';
 
-          @@ -125,6 +128,9 @@ class HealthStorageService extends ChangeNotifier {
+          @@ -125,6 +130,11 @@ class HealthStorageService extends ChangeNotifier {
              bool _keepAliveEnabled = true;
              UserPhysicalProfile _physicalProfile = const UserPhysicalProfile();
              WatchPreferences _watchPreferences = const WatchPreferences();
           +  bool _raiseWrist = true;
           +  WatchReminder _waterReminder = const WatchReminder();
           +  WatchReminder _sedentaryReminder = const WatchReminder();
+          +  WatchReminder _quietHours = const WatchReminder(startHour: 22, endHour: 7);
+          +  final List<WorkoutRecord> _workouts = [];
              NotificationPreferences _notificationPreferences =
                  const NotificationPreferences();
 
-          @@ -139,6 +145,9 @@ class HealthStorageService extends ChangeNotifier {
+          @@ -139,6 +149,11 @@ class HealthStorageService extends ChangeNotifier {
              bool get keepAliveEnabled => _keepAliveEnabled;
              UserPhysicalProfile get physicalProfile => _physicalProfile;
              WatchPreferences get watchPreferences => _watchPreferences;
           +  bool get raiseWrist => _raiseWrist;
           +  WatchReminder get waterReminder => _waterReminder;
           +  WatchReminder get sedentaryReminder => _sedentaryReminder;
+          +  WatchReminder get quietHours => _quietHours;
+          +  List<WorkoutRecord> get workouts => List.unmodifiable(_workouts);
              NotificationPreferences get notificationPreferences =>
                  _notificationPreferences;
 
-          @@ -161,6 +170,16 @@ class HealthStorageService extends ChangeNotifier {
+          @@ -161,6 +176,27 @@ class HealthStorageService extends ChangeNotifier {
                    jsonDecode(rawProfile) as Map<String, dynamic>,
                  );
                }
           +    _raiseWrist = prefs.getBool(_kWristKey) ?? true;
-          +    WatchReminder reminder(String key) {
+          +    WatchReminder reminder(
+          +      String key, [
+          +      WatchReminder fallback = const WatchReminder(),
+          +    ]) {
           +      final raw = prefs.getString(key);
-          +      if (raw == null || raw.isEmpty) return const WatchReminder();
+          +      if (raw == null || raw.isEmpty) return fallback;
           +      return WatchReminder.fromJson(jsonDecode(raw) as Map<String, dynamic>);
           +    }
           +
           +    _waterReminder = reminder(_kWaterKey);
           +    _sedentaryReminder = reminder(_kSedentaryKey);
+          +    _quietHours = reminder(_kQuietKey, _quietHours);
+          +    _workouts
+          +      ..clear()
+          +      ..addAll(
+          +        (prefs.getStringList(_kWorkoutsKey) ?? const []).map(
+          +          (s) => WorkoutRecord.fromJson(jsonDecode(s) as Map<String, dynamic>),
+          +        ),
+          +      );
           +
                final rawWatchPrefs = prefs.getString(_kWatchPrefsKey);
                if (rawWatchPrefs != null && rawWatchPrefs.isNotEmpty) {
                  _watchPreferences = WatchPreferences.fromJson(
-          @@ -264,6 +283,27 @@ class HealthStorageService extends ChangeNotifier {
+          @@ -264,6 +300,46 @@ class HealthStorageService extends ChangeNotifier {
                notifyListeners();
              }
 
@@ -1030,16 +1083,35 @@ jobs:
           +    notifyListeners();
           +  }
           +
-          +  Future<void> setReminder(WatchReminder r, {required bool water}) async {
-          +    if (water) {
-          +      _waterReminder = r;
-          +    } else {
-          +      _sedentaryReminder = r;
+          +  Future<void> setReminder(ReminderKind kind, WatchReminder r) async {
+          +    final String key;
+          +    switch (kind) {
+          +      case ReminderKind.water:
+          +        _waterReminder = r;
+          +        key = _kWaterKey;
+          +      case ReminderKind.sedentary:
+          +        _sedentaryReminder = r;
+          +        key = _kSedentaryKey;
+          +      case ReminderKind.quiet:
+          +        _quietHours = r;
+          +        key = _kQuietKey;
           +    }
           +    final prefs = await SharedPreferences.getInstance();
-          +    await prefs.setString(
-          +      water ? _kWaterKey : _kSedentaryKey,
-          +      jsonEncode(r.toJson()),
+          +    await prefs.setString(key, jsonEncode(r.toJson()));
+          +    notifyListeners();
+          +  }
+          +
+          +  /// Guarda o treino uma única vez (mesmo início = mesmo treino).
+          +  Future<void> addWorkout(WorkoutRecord w) async {
+          +    _workouts
+          +      ..removeWhere((e) => e.start == w.start)
+          +      ..add(w)
+          +      ..sort((a, b) => b.start.compareTo(a.start));
+          +    if (_workouts.length > 200) _workouts.removeRange(200, _workouts.length);
+          +    final prefs = await SharedPreferences.getInstance();
+          +    await prefs.setStringList(
+          +      _kWorkoutsKey,
+          +      _workouts.map((e) => jsonEncode(e.toJson())).toList(),
           +    );
           +    notifyListeners();
           +  }
@@ -1148,22 +1220,25 @@ jobs:
                if (!isAndroid) return false;
                try {
           diff --git a/lib/protocol/bc_frame.dart b/lib/protocol/bc_frame.dart
-          index f4ec824..c327ca6 100644
+          index f4ec824..74f3075 100644
           --- a/lib/protocol/bc_frame.dart
           +++ b/lib/protocol/bc_frame.dart
-          @@ -21,17 +21,23 @@ abstract final class BcOpcode {
+          @@ -21,17 +21,26 @@ abstract final class BcOpcode {
              static const int battery = 0x48;
              static const int stepGoal = 0x49;
              static const int steps30Min = 0x4A;
           -  static const int pushNotification = 0x4C;
+          +  static const int cycleTracking = 0x6E;
           +  static const int phoneControl = 0x6F;
           +  static const int pushNotification = 0x0B; // 0x4C não exibe nada no RL-51
              static const int deviceSettings = 0x4E;
              static const int sleepHistory = 0x4F;
+          +  static const int workoutRecord = 0x50;
              static const int realtimeActivity = 0x51;
              static const int weatherForecast = 0x52;
              static const int weatherCurrent = 0x53;
           +  static const int raiseWrist = 0x54;
+          +  static const int doNotDisturb = 0x55;
           +  static const int sedentaryReminder = 0x56;
           +  static const int waterReminder = 0x57;
              static const int alarms = 0x5A;
@@ -1177,7 +1252,7 @@ jobs:
              static const int flashEraseStatus = 0x72;
              static const int deviceCapabilities = 0x79;
           diff --git a/lib/protocol/bc_parser.dart b/lib/protocol/bc_parser.dart
-          index 216b10e..3847e37 100644
+          index 216b10e..178099e 100644
           --- a/lib/protocol/bc_parser.dart
           +++ b/lib/protocol/bc_parser.dart
           @@ -60,7 +60,7 @@ abstract final class BcParser {
@@ -1221,7 +1296,7 @@ jobs:
              /// `0x51`: Notificação em tempo real de atividade (16 bytes: 4 × uint32 LE).
              static DailyActivityTotals? parseRealtimeActivity(
                BcFrame frame, {
-          @@ -251,25 +267,97 @@ abstract final class BcParser {
+          @@ -251,25 +267,163 @@ abstract final class BcParser {
                );
              }
 
@@ -1294,6 +1369,72 @@ jobs:
           +        ],
           +      );
           +
+          +  /// `0x55`: não perturbe em uma janela de horário (pode virar a noite).
+          +  static BcFrame buildDoNotDisturb(WatchReminder r) => BcFrame.build(
+          +        cmd: BcOpcode.doNotDisturb,
+          +        direction: BcDirection.write,
+          +        payload: [
+          +          r.enabled ? 1 : 0,
+          +          r.startHour.clamp(0, 23),
+          +          0,
+          +          r.endHour.clamp(0, 23),
+          +          0,
+          +        ],
+          +      );
+          +
+          +  /// `0x6E`: ciclo menstrual. A data vai como meia-noite local, na mesma
+          +  /// convenção do acerto de hora; o aviso é 2 dias antes, às 9h.
+          +  static BcFrame buildCycle({
+          +    required bool enabled,
+          +    required DateTime lastStart,
+          +    required int cycleDays,
+          +    required int periodDays,
+          +  }) {
+          +    final data = ByteData(14)
+          +      ..setUint8(0, 1)
+          +      ..setUint8(1, 1)
+          +      ..setUint8(2, 2)
+          +      ..setUint8(3, enabled ? 1 : 0)
+          +      ..setUint8(4, periodDays.clamp(1, 255))
+          +      ..setUint8(5, cycleDays.clamp(1, 255))
+          +      ..setUint32(
+          +        6,
+          +        DateTime.utc(lastStart.year, lastStart.month, lastStart.day)
+          +                .millisecondsSinceEpoch ~/
+          +            1000,
+          +        Endian.little,
+          +      )
+          +      ..setUint32(10, 9 * 3600, Endian.little);
+          +    return BcFrame.build(
+          +      cmd: BcOpcode.cycleTracking,
+          +      direction: BcDirection.write,
+          +      payload: data.buffer.asUint8List(),
+          +    );
+          +  }
+          +
+          +  /// `0x50`: um treino por frame; `null` quando não há registro válido.
+          +  static WorkoutRecord? parseWorkout(BcFrame frame) {
+          +    final p = frame.payload;
+          +    if (frame.cmd != BcOpcode.workoutRecord ||
+          +        frame.direction != BcDirection.notify ||
+          +        p.length < 28) {
+          +      return null;
+          +    }
+          +    final ts = _u32le(p, 8);
+          +    if (ts < 1577836800) return null; // antes de 2020: registro vazio
+          +    // O relógio guarda a hora local como se fosse UTC.
+          +    final u = DateTime.fromMillisecondsSinceEpoch(ts * 1000, isUtc: true);
+          +    return WorkoutRecord(
+          +      sportType: p[0],
+          +      start: DateTime(u.year, u.month, u.day, u.hour, u.minute, u.second),
+          +      heartRate: p[1],
+          +      durationSeconds: _u32le(p, 12),
+          +      steps: _u32le(p, 16),
+          +      caloriesKcal: _u32le(p, 20) / 10.0,
+          +      distanceKm: _u32le(p, 24) / 10000.0,
+          +    );
+          +  }
+          +
           +  /// `0x6A`: relógio pede para tocar (`true`) ou parar (`false`) o celular.
           +  static bool? parseFindPhone(BcFrame frame) {
           +    if (frame.cmd != BcOpcode.findPhone ||
@@ -1327,10 +1468,16 @@ jobs:
              /// `0x43`: Sincroniza data/hora local no relógio (`uint32 LE`).
              static BcFrame buildSyncTime(DateTime localTime) {
                // No protocolo observado (`BC430204 9C57266B 84`), o relógio recebe Unix epoch ajustado pelo offset local.
-          @@ -528,6 +616,16 @@ abstract final class BcParser {
+          @@ -528,6 +682,22 @@ abstract final class BcParser {
                    return frame.direction == BcDirection.notify
                        ? 'Firmware: ${parseFirmwareVersion(frame)}'
                        : 'Consultar firmware';
+          +      case BcOpcode.workoutRecord:
+          +        return 'Treino gravado';
+          +      case BcOpcode.doNotDisturb:
+          +        return 'Não perturbe';
+          +      case BcOpcode.cycleTracking:
+          +        return 'Ciclo menstrual';
           +      case BcOpcode.findPhone:
           +        return 'Encontrar celular';
           +      case BcOpcode.raiseWrist:
@@ -1345,14 +1492,58 @@ jobs:
                    return 'Atualizar perfil físico';
                  case BcOpcode.distanceUnit:
           diff --git a/lib/protocol/watch_models.dart b/lib/protocol/watch_models.dart
-          index b02caec..dd5cd12 100644
+          index b02caec..f4b1f07 100644
           --- a/lib/protocol/watch_models.dart
           +++ b/lib/protocol/watch_models.dart
-          @@ -324,6 +324,35 @@ class WatchPreferences {
+          @@ -324,6 +324,79 @@ class WatchPreferences {
                  );
            }
 
-          +/// Lembrete periódico do relógio (água ou sedentarismo).
+          +/// Treino gravado pelo relógio (`0x50`). Batimentos e duração foram deduzidos
+          +/// dos nomes originais (`xl` = 心率, `hs` = 耗时) e ainda precisam de validação.
+          +class WorkoutRecord {
+          +  final int sportType;
+          +  final DateTime start;
+          +  final int heartRate;
+          +  final int durationSeconds;
+          +  final int steps;
+          +  final double caloriesKcal;
+          +  final double distanceKm;
+          +
+          +  const WorkoutRecord({
+          +    required this.sportType,
+          +    required this.start,
+          +    required this.heartRate,
+          +    required this.durationSeconds,
+          +    required this.steps,
+          +    required this.caloriesKcal,
+          +    required this.distanceKm,
+          +  });
+          +
+          +  Map<String, dynamic> toJson() => {
+          +        'type': sportType,
+          +        'start': start.toIso8601String(),
+          +        'hr': heartRate,
+          +        'duration': durationSeconds,
+          +        'steps': steps,
+          +        'kcal': caloriesKcal,
+          +        'km': distanceKm,
+          +      };
+          +
+          +  factory WorkoutRecord.fromJson(Map<String, dynamic> m) => WorkoutRecord(
+          +        sportType: (m['type'] as num?)?.toInt() ?? 0,
+          +        start: DateTime.tryParse(m['start'] as String? ?? '') ?? DateTime(2000),
+          +        heartRate: (m['hr'] as num?)?.toInt() ?? 0,
+          +        durationSeconds: (m['duration'] as num?)?.toInt() ?? 0,
+          +        steps: (m['steps'] as num?)?.toInt() ?? 0,
+          +        caloriesKcal: (m['kcal'] as num?)?.toDouble() ?? 0,
+          +        distanceKm: (m['km'] as num?)?.toDouble() ?? 0,
+          +      );
+          +}
+          +
+          +enum ReminderKind { water, sedentary, quiet }
+          +
+          +/// Janela de horário do relógio (água, sedentarismo ou não perturbe).
           +class WatchReminder {
           +  final bool enabled;
           +  final int intervalMinutes;
@@ -1385,10 +1576,10 @@ jobs:
              final bool enabled;
              final bool calls;
           diff --git a/lib/ui/settings_tab.dart b/lib/ui/settings_tab.dart
-          index 3e72717..bd4f215 100644
+          index 3e72717..370177d 100644
           --- a/lib/ui/settings_tab.dart
           +++ b/lib/ui/settings_tab.dart
-          @@ -4,6 +4,7 @@ import '../ble/ultra_ble_service.dart';
+          @@ -4,9 +4,11 @@ import '../ble/ultra_ble_service.dart';
            import '../integrations/health_storage.dart';
            import '../integrations/webhook_sync.dart';
            import '../integrations/weather_service.dart';
@@ -1396,7 +1587,30 @@ jobs:
            import 'app_theme.dart';
            import 'webhook_sync_tab.dart';
            import 'protocol_tab.dart';
-          @@ -474,6 +475,100 @@ class _SettingsTabState extends State<SettingsTab> {
+          +import 'workouts_view.dart';
+
+           class SettingsTab extends StatefulWidget {
+             final UltraBleService ble;
+          @@ -341,6 +343,18 @@ class _SettingsTabState extends State<SettingsTab> {
+               }
+             }
+
+          +  void _openWorkoutsPage() {
+          +    Navigator.of(context).push(
+          +      MaterialPageRoute<void>(
+          +        builder: (_) => _SubScreenShell(
+          +          title: 'Treinos do relógio',
+          +          listenable: widget.storage,
+          +          builder: () => WorkoutsView(ble: widget.ble, storage: widget.storage),
+          +        ),
+          +      ),
+          +    );
+          +  }
+          +
+             void _openWebhookSyncPage() {
+               Navigator.of(context).push(
+                 MaterialPageRoute<void>(
+          @@ -474,6 +488,108 @@ class _SettingsTabState extends State<SettingsTab> {
                return 'Configurar cidade (Open-Meteo sem chave)';
              }
 
@@ -1417,9 +1631,10 @@ jobs:
           +
           +  Future<void> _editReminder(
           +    UltraBleService ble,
-          +    WatchReminder current, {
-          +    required bool water,
-          +  }) async {
+          +    WatchReminder current,
+          +    ReminderKind kind,
+          +  ) async {
+          +    final quiet = kind == ReminderKind.quiet;
           +    var enabled = current.enabled;
           +    var interval = current.intervalMinutes;
           +    var start = current.startHour;
@@ -1431,20 +1646,27 @@ jobs:
           +      context: context,
           +      builder: (ctx) => StatefulBuilder(
           +        builder: (ctx, setModalState) => AlertDialog(
-          +          title: Text(water ? 'Beber água' : 'Levantar-se'),
+          +          title: Text(
+          +            switch (kind) {
+          +              ReminderKind.water => 'Beber água',
+          +              ReminderKind.sedentary => 'Levantar-se',
+          +              ReminderKind.quiet => 'Não perturbe',
+          +            },
+          +          ),
           +          content: Column(
           +            mainAxisSize: MainAxisSize.min,
           +            children: [
           +              Row(
           +                children: [
-          +                  const Expanded(child: Text('Lembrete ligado')),
+          +                  const Expanded(child: Text('Ligado')),
           +                  Switch(
           +                    value: enabled,
           +                    onChanged: (v) => setModalState(() => enabled = v),
           +                  ),
           +                ],
           +              ),
-          +              DropdownButtonFormField<int>(
+          +              if (!quiet)
+          +                DropdownButtonFormField<int>(
           +                initialValue: interval,
           +                decoration: const InputDecoration(labelText: 'Intervalo'),
           +                items: [
@@ -1473,7 +1695,7 @@ jobs:
           +              child: const Text('Cancelar'),
           +            ),
           +            FilledButton(
-          +              onPressed: end > start
+          +              onPressed: (quiet ? end != start : end > start)
           +                  ? () => Navigator.pop(
           +                        ctx,
           +                        WatchReminder(
@@ -1491,13 +1713,13 @@ jobs:
           +      ),
           +    );
           +    if (next == null) return;
-          +    _reportWatchWrite(await ble.applyReminder(next, water: water));
+          +    _reportWatchWrite(await ble.applyReminder(kind, next));
           +  }
           +
              @override
              Widget build(BuildContext context) {
                final p = AppPalette.of(context);
-          @@ -521,6 +616,39 @@ class _SettingsTabState extends State<SettingsTab> {
+          @@ -521,6 +637,60 @@ class _SettingsTabState extends State<SettingsTab> {
                      ],
                    ),
 
@@ -1520,7 +1742,11 @@ jobs:
           +              iconColor: const Color(0xFF0284C7),
           +              title: 'Beber água',
           +              subtitle: _reminderSubtitle(storage.waterReminder),
-          +              onTap: () => _editReminder(ble, storage.waterReminder, water: true),
+          +              onTap: () => _editReminder(
+          +                ble,
+          +                storage.waterReminder,
+          +                ReminderKind.water,
+          +              ),
           +            ),
           +            _SettingsRow(
           +              icon: Icons.directions_walk_rounded,
@@ -1528,7 +1754,24 @@ jobs:
           +              title: 'Levantar-se',
           +              subtitle: _reminderSubtitle(storage.sedentaryReminder),
           +              onTap: () =>
-          +                  _editReminder(ble, storage.sedentaryReminder, water: false),
+          +                  _editReminder(
+          +                ble,
+          +                storage.sedentaryReminder,
+          +                ReminderKind.sedentary,
+          +              ),
+          +            ),
+          +            _SettingsRow(
+          +              icon: Icons.nightlight_outlined,
+          +              iconColor: const Color(0xFF475569),
+          +              title: 'Não perturbe',
+          +              subtitle: storage.quietHours.enabled
+          +                  ? 'Das ${storage.quietHours.startHour}h às ${storage.quietHours.endHour}h'
+          +                  : 'Desligado',
+          +              onTap: () => _editReminder(
+          +                ble,
+          +                storage.quietHours,
+          +                ReminderKind.quiet,
+          +              ),
           +              showDivider: false,
           +            ),
           +          ],
@@ -1537,8 +1780,24 @@ jobs:
                    const SizedBox(height: 22),
                    const _SettingsGroupHeader('Clima Automático & Segundo Plano'),
                    _SettingsGroupCard(
+          @@ -576,6 +746,15 @@ class _SettingsTabState extends State<SettingsTab> {
+                             sync.pendingCount > 0 ? '${sync.pendingCount}' : null,
+                         onTap: _openWebhookSyncPage,
+                       ),
+          +            _SettingsRow(
+          +              icon: Icons.fitness_center_rounded,
+          +              iconColor: const Color(0xFFEA580C),
+          +              title: 'Treinos do relógio',
+          +              subtitle: storage.workouts.isEmpty
+          +                  ? 'Nenhum treino recebido ainda'
+          +                  : '${storage.workouts.length} treino(s) salvos',
+          +              onTap: _openWorkoutsPage,
+          +            ),
+                       _SettingsRow(
+                         icon: Icons.history_rounded,
+                         iconColor: const Color(0xFF7C3AED),
           diff --git a/lib/ui/wellness_tab.dart b/lib/ui/wellness_tab.dart
-          index 34fa2fc..68c5446 100644
+          index 34fa2fc..0263c60 100644
           --- a/lib/ui/wellness_tab.dart
           +++ b/lib/ui/wellness_tab.dart
           @@ -127,7 +127,7 @@ class _WellnessTabState extends State<WellnessTab> {
@@ -1550,8 +1809,111 @@ jobs:
                    title: 'Oração • ${item.formatted}',
                    message: item.name,
                  ),
+          @@ -623,6 +623,27 @@ class _WellnessTabState extends State<WellnessTab> {
+                                   ),
+                                 ],
+                               ),
+          +                    TextButton(
+          +                      onPressed: () async {
+          +                        final messenger = ScaffoldMessenger.of(context);
+          +                        final ok = await widget.ble.sendCycle(
+          +                          enabled: true,
+          +                          lastStart: cycle.lastPeriodStart,
+          +                          cycleDays: cycle.cycleLengthDays,
+          +                          periodDays: cycle.periodLengthDays,
+          +                        );
+          +                        messenger.showSnackBar(
+          +                          SnackBar(
+          +                            content: Text(
+          +                              ok
+          +                                  ? 'Enviado ao relógio.'
+          +                                  : 'Conecte o relógio para enviar.',
+          +                            ),
+          +                          ),
+          +                        );
+          +                      },
+          +                      child: const Text('Enviar ao relógio'),
+          +                    ),
+                             ],
+                           )
+                         : const SizedBox.shrink(),
+          diff --git a/lib/ui/workouts_view.dart b/lib/ui/workouts_view.dart
+          new file mode 100644
+          index 0000000..e0bdc2d
+          --- /dev/null
+          +++ b/lib/ui/workouts_view.dart
+          @@ -0,0 +1,69 @@
+          +import 'package:material_ui/material_ui.dart';
+          +
+          +import '../ble/ultra_ble_service.dart';
+          +import '../integrations/health_storage.dart';
+          +import '../protocol/watch_models.dart';
+          +
+          +class WorkoutsView extends StatelessWidget {
+          +  final UltraBleService ble;
+          +  final HealthStorageService storage;
+          +
+          +  const WorkoutsView({super.key, required this.ble, required this.storage});
+          +
+          +  String _two(int v) => v.toString().padLeft(2, '0');
+          +
+          +  String _title(WorkoutRecord w) {
+          +    final d = w.start;
+          +    return '${_two(d.day)}/${_two(d.month)} às ${_two(d.hour)}:${_two(d.minute)}'
+          +        ' • tipo ${w.sportType}';
+          +  }
+          +
+          +  String _details(WorkoutRecord w) {
+          +    final min = w.durationSeconds ~/ 60;
+          +    final sec = w.durationSeconds % 60;
+          +    return [
+          +      '$min min ${_two(sec)} s',
+          +      '${w.steps} passos',
+          +      '${w.distanceKm.toStringAsFixed(2)} km',
+          +      '${w.caloriesKcal.toStringAsFixed(1)} kcal',
+          +      if (w.heartRate > 0) '${w.heartRate} bpm',
+          +    ].join(' • ');
+          +  }
+          +
+          +  @override
+          +  Widget build(BuildContext context) {
+          +    final workouts = storage.workouts;
+          +    return ListView(
+          +      padding: const EdgeInsets.all(16),
+          +      children: [
+          +        FilledButton(
+          +          onPressed: () async {
+          +            final messenger = ScaffoldMessenger.of(context);
+          +            final ok = await ble.requestWorkouts();
+          +            messenger.showSnackBar(
+          +              SnackBar(
+          +                content: Text(
+          +                  ok
+          +                      ? 'Pedido enviado ao relógio.'
+          +                      : 'Conecte o relógio para buscar os treinos.',
+          +                ),
+          +              ),
+          +            );
+          +          },
+          +          child: const Text('Buscar no relógio'),
+          +        ),
+          +        const SizedBox(height: 12),
+          +        if (workouts.isEmpty)
+          +          const Text('Faça um treino no relógio e toque em buscar.')
+          +        else
+          +          for (final w in workouts)
+          +            ListTile(
+          +              contentPadding: EdgeInsets.zero,
+          +              leading: const Icon(Icons.fitness_center_rounded),
+          +              title: Text(_title(w)),
+          +              subtitle: Text(_details(w)),
+          +            ),
+          +      ],
+          +    );
+          +  }
+          +}
           diff --git a/test/bc_protocol_test.dart b/test/bc_protocol_test.dart
-          index a3d4461..5c7b339 100644
+          index a3d4461..ed84c74 100644
           --- a/test/bc_protocol_test.dart
           +++ b/test/bc_protocol_test.dart
           @@ -1,6 +1,7 @@
@@ -1562,7 +1924,7 @@ jobs:
            import 'package:open_ultra/protocol/bc_frame.dart';
            import 'package:open_ultra/protocol/bc_parser.dart';
            import 'package:open_ultra/protocol/bcsdial.dart';
-          @@ -32,6 +33,67 @@ void main() {
+          @@ -32,6 +33,112 @@ void main() {
                  expect(b.isCharging, isFalse);
                });
 
@@ -1604,6 +1966,51 @@ jobs:
           +          BcParser.parseFindPhone(BcFrame.tryParse(BcFrame.hexToBytes(hex))!);
           +      expect(ring('BC6A03010101'), isTrue);
           +      expect(ring('BC6A03010000'), isFalse);
+          +    });
+          +
+          +    test('não perturbe, ciclo e treino', () {
+          +      expect(
+          +        BcParser.buildDoNotDisturb(
+          +          const WatchReminder(enabled: true, startHour: 22, endHour: 7),
+          +        ).toHex(),
+          +        'BC5502050116000700' '1E',
+          +      );
+          +      final cycle = BcParser.buildCycle(
+          +        enabled: true,
+          +        lastStart: DateTime(2023, 11, 14, 15),
+          +        cycleDays: 28,
+          +        periodDays: 5,
+          +      );
+          +      expect(cycle.payload.sublist(0, 6), [1, 1, 2, 1, 5, 28]);
+          +      expect(
+          +        ByteData.sublistView(Uint8List.fromList(cycle.payload))
+          +            .getUint32(6, Endian.little),
+          +        1699920000,
+          +      );
+          +
+          +      final data = ByteData(28)
+          +        ..setUint8(0, 3)
+          +        ..setUint8(1, 120)
+          +        ..setUint32(8, 1798650000, Endian.little)
+          +        ..setUint32(12, 930, Endian.little)
+          +        ..setUint32(16, 1500, Endian.little)
+          +        ..setUint32(20, 755, Endian.little)
+          +        ..setUint32(24, 12000, Endian.little);
+          +      final w = BcParser.parseWorkout(
+          +        BcFrame.build(
+          +          cmd: BcOpcode.workoutRecord,
+          +          direction: BcDirection.notify,
+          +          payload: data.buffer.asUint8List(),
+          +        ),
+          +      )!;
+          +      final utc = DateTime.fromMillisecondsSinceEpoch(
+          +        1798650000 * 1000,
+          +        isUtc: true,
+          +      );
+          +      expect([w.start.day, w.start.hour], [utc.day, utc.hour]);
+          +      expect(w.durationSeconds, 930);
+          +      expect(w.distanceKm, closeTo(1.2, 1e-9));
+          +      expect(w.caloriesKcal, closeTo(75.5, 1e-9));
           +    });
           +
           +    test('espera entre reconexões cresce e tem limite', () {
