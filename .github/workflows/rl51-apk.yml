@@ -227,14 +227,15 @@ jobs:
            }
           diff --git a/android/app/src/main/kotlin/dev/openultra/open_ultra/UltraEngine.kt b/android/app/src/main/kotlin/dev/openultra/open_ultra/UltraEngine.kt
           new file mode 100644
-          index 0000000..393f134
+          index 0000000..5fcf6a4
           --- /dev/null
           +++ b/android/app/src/main/kotlin/dev/openultra/open_ultra/UltraEngine.kt
-          @@ -0,0 +1,216 @@
+          @@ -0,0 +1,259 @@
           +package dev.openultra.open_ultra
           +
           +import android.Manifest
           +import android.content.BroadcastReceiver
+          +import android.content.ContentValues
           +import android.content.Context
           +import android.content.Intent
           +import android.content.IntentFilter
@@ -244,6 +245,9 @@ jobs:
           +import android.location.LocationManager
           +import android.media.AudioManager
           +import android.os.Build
+          +import android.os.Handler
+          +import android.os.Looper
+          +import android.provider.MediaStore
           +import android.provider.Settings
           +import android.view.KeyEvent
           +import androidx.core.content.ContextCompat
@@ -251,6 +255,8 @@ jobs:
           +import io.flutter.embedding.engine.dart.DartExecutor
           +import io.flutter.plugin.common.EventChannel
           +import io.flutter.plugin.common.MethodChannel
+          +import java.io.File
+          +import java.io.IOException
           +import java.util.Locale
           +
           +/**
@@ -304,6 +310,18 @@ jobs:
           +                "stopKeepAlive" -> {
           +                    UltraKeepAliveService.stop(context)
           +                    result.success(true)
+          +                }
+          +
+          +                "savePhoto" -> {
+          +                    val path = call.argument<String>("path")
+          +                    if (path == null) {
+          +                        result.success(false)
+          +                    } else {
+          +                        Thread {
+          +                            val ok = savePhoto(context, path)
+          +                            Handler(Looper.getMainLooper()).post { result.success(ok) }
+          +                        }.start()
+          +                    }
           +                }
           +
           +                "findPhone" -> {
@@ -394,6 +412,31 @@ jobs:
           +            IntentFilter(Intent.ACTION_USER_PRESENT),
           +            ContextCompat.RECEIVER_NOT_EXPORTED
           +        )
+          +    }
+          +
+          +    private fun savePhoto(context: Context, path: String): Boolean {
+          +        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+          +        val resolver = context.contentResolver
+          +        val values = ContentValues().apply {
+          +            put(MediaStore.Images.Media.DISPLAY_NAME, "OpenUltra_${System.currentTimeMillis()}.jpg")
+          +            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+          +            put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Open Ultra")
+          +            put(MediaStore.Images.Media.IS_PENDING, 1)
+          +        }
+          +        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+          +            ?: return false
+          +        return try {
+          +            val out = resolver.openOutputStream(uri) ?: throw IOException("sem saída")
+          +            out.use { o -> File(path).inputStream().use { it.copyTo(o) } }
+          +            values.clear()
+          +            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+          +            resolver.update(uri, values, null, null)
+          +            File(path).delete()
+          +            true
+          +        } catch (_: Exception) {
+          +            resolver.delete(uri, null, null)
+          +            false
+          +        }
           +    }
           +
           +    private fun isNotificationListenerEnabled(context: Context): Boolean {
@@ -600,7 +643,7 @@ jobs:
 
                    val payload = hashMapOf<String, Any>(
           diff --git a/lib/ble/ultra_ble_service.dart b/lib/ble/ultra_ble_service.dart
-          index 501fa4e..6a4c5c6 100644
+          index 501fa4e..680f7d1 100644
           --- a/lib/ble/ultra_ble_service.dart
           +++ b/lib/ble/ultra_ble_service.dart
           @@ -87,6 +87,25 @@ class UltraBleService extends ChangeNotifier {
@@ -808,7 +851,7 @@ jobs:
                ];
 
                try {
-          @@ -559,6 +685,58 @@ class UltraBleService extends ChangeNotifier {
+          @@ -559,6 +685,78 @@ class UltraBleService extends ChangeNotifier {
                await sendFrame(BcParser.buildWeatherForecast7Days(days));
              }
 
@@ -861,13 +904,33 @@ jobs:
           +        ),
           +      );
           +
+          +  final StreamController<int> _cameraEvents = StreamController<int>.broadcast();
+          +
+          +  /// Botões da câmera no relógio: 0 = fechar, 1 = disparar, 2 = abrir.
+          +  Stream<int> get cameraEvents => _cameraEvents.stream;
+          +
+          +  Future<bool> setCameraOpen(bool open) => _trySend(BcParser.buildCamera(open));
+          +
+          +  Future<bool> sendQrCard({
+          +    required bool payment,
+          +    required int slot,
+          +    required String content,
+          +  }) async {
+          +    final frame = BcParser.buildQrCard(
+          +      payment: payment,
+          +      slot: slot,
+          +      content: content,
+          +    );
+          +    return frame != null && await _trySend(frame);
+          +  }
+          +
           +  Future<bool> requestWorkouts() =>
           +      _trySend(BcFrame.query(BcOpcode.workoutRecord));
           +
              Future<void> toggleFindWatch() async {
                if (!isConnected) return;
                final next = !_isFindingWatch;
-          @@ -609,16 +787,22 @@ class UltraBleService extends ChangeNotifier {
+          @@ -609,16 +807,22 @@ class UltraBleService extends ChangeNotifier {
                if (!isConnected) return;
                await sendFrame(
                  BcParser.buildPushNotification(
@@ -893,7 +956,7 @@ jobs:
                if (enabled) {
                  final name = _connectedDevice?.platformName.isNotEmpty == true
                      ? _connectedDevice!.platformName
-          @@ -644,33 +828,55 @@ class UltraBleService extends ChangeNotifier {
+          @@ -644,33 +848,55 @@ class UltraBleService extends ChangeNotifier {
                _phoneNotifSub = null;
              }
 
@@ -956,7 +1019,7 @@ jobs:
                }
 
                if (appType == null) return;
-          @@ -706,10 +912,14 @@ class UltraBleService extends ChangeNotifier {
+          @@ -706,10 +932,14 @@ class UltraBleService extends ChangeNotifier {
                final candidates = [..._systemDevices, ..._bondedDevices];
                for (final d in candidates) {
                  if (d.remoteId.str.toUpperCase() == lastMac.toUpperCase()) {
@@ -972,13 +1035,17 @@ jobs:
              }
 
              void _startAutoWeatherLoop() {
-          @@ -942,6 +1152,22 @@ class UltraBleService extends ChangeNotifier {
+          @@ -942,6 +1172,26 @@ class UltraBleService extends ChangeNotifier {
                      unawaited(_respondAutoWeatherRequest());
                    }
                    break;
           +      case BcOpcode.workoutRecord:
           +        final workout = BcParser.parseWorkout(frame);
           +        if (workout != null) unawaited(storage?.addWorkout(workout));
+          +        break;
+          +      case BcOpcode.remoteCamera:
+          +        final event = BcParser.parseCamera(frame);
+          +        if (event != null) _cameraEvents.add(event);
           +        break;
           +      case BcOpcode.findPhone:
           +        final ring = BcParser.parseFindPhone(frame);
@@ -995,7 +1062,7 @@ jobs:
                  case BcOpcode.dailyTotals:
                    _activity = BcParser.parseDailyTotals(frame);
                    _recordAndNotifyHealth();
-          @@ -1061,6 +1287,8 @@ class UltraBleService extends ChangeNotifier {
+          @@ -1061,6 +1311,8 @@ class UltraBleService extends ChangeNotifier {
 
              @override
              void dispose() {
@@ -1120,10 +1187,10 @@ jobs:
                _watchPreferences = wp;
                final prefs = await SharedPreferences.getInstance();
           diff --git a/lib/main.dart b/lib/main.dart
-          index bab37e0..c0c316a 100644
+          index bab37e0..e14c021 100644
           --- a/lib/main.dart
           +++ b/lib/main.dart
-          @@ -6,6 +6,7 @@ import 'ble/ultra_ble_service.dart';
+          @@ -6,9 +6,11 @@ import 'ble/ultra_ble_service.dart';
            import 'integrations/health_storage.dart';
            import 'integrations/webhook_sync.dart';
            import 'integrations/wellness_storage.dart';
@@ -1131,11 +1198,33 @@ jobs:
            import 'ui/app_theme.dart';
            import 'ui/connect_tab.dart';
            import 'ui/dashboard_tab.dart';
-          @@ -65,11 +66,13 @@ class _OpenUltraAppState extends State<OpenUltraApp>
+          +import 'ui/remote_camera_page.dart';
+           import 'ui/settings_tab.dart';
+           import 'ui/smartface_tab.dart';
+           import 'ui/wellness_tab.dart';
+          @@ -25,6 +27,8 @@ class OpenUltraApp extends StatefulWidget {
+             State<OpenUltraApp> createState() => _OpenUltraAppState();
+           }
+
+          +final _navigatorKey = GlobalKey<NavigatorState>();
+          +
+           class _OpenUltraAppState extends State<OpenUltraApp>
+               with WidgetsBindingObserver {
+             final HealthStorageService _storage = HealthStorageService();
+          @@ -65,11 +69,22 @@ class _OpenUltraAppState extends State<OpenUltraApp>
                    unawaited(_webhookSync.flushQueue());
                  }
                });
           +    AndroidNativeBridge.onUserPresent(_ble.reconnectNow);
+          +    // O relógio pediu a câmera: só abre se o app estiver na tela.
+          +    _ble.cameraEvents.listen((event) {
+          +      final navigator = _navigatorKey.currentState;
+          +      if (event == 2 &&
+          +          navigator != null &&
+          +          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+          +        unawaited(RemoteCameraPage.open(navigator, _ble));
+          +      }
+          +    });
                await _ble.tryAutoReconnect();
              }
 
@@ -1145,8 +1234,16 @@ jobs:
                if (state == AppLifecycleState.resumed &&
                    _webhookSync.isConfigured &&
                    _webhookSync.autoSyncEnabled) {
+          @@ -113,6 +128,7 @@ class _OpenUltraAppState extends State<OpenUltraApp>
+                 listenable: _storage,
+                 builder: (context, _) {
+                   return MaterialApp(
+          +          navigatorKey: _navigatorKey,
+                     title: 'Open Ultra',
+                     debugShowCheckedModeBanner: false,
+                     theme: AppPalette.buildLightTheme(),
           diff --git a/lib/platform/android_bridge.dart b/lib/platform/android_bridge.dart
-          index 8b3d6c1..abdce31 100644
+          index 8b3d6c1..9c341e3 100644
           --- a/lib/platform/android_bridge.dart
           +++ b/lib/platform/android_bridge.dart
           @@ -11,12 +11,20 @@ class IncomingPhoneNotification {
@@ -1196,7 +1293,7 @@ jobs:
              static Future<void> startKeepAlive({
                required String title,
                required String text,
-          @@ -77,6 +97,22 @@ abstract final class AndroidNativeBridge {
+          @@ -77,6 +97,33 @@ abstract final class AndroidNativeBridge {
                } catch (_) {}
              }
 
@@ -1206,6 +1303,17 @@ jobs:
           +    try {
           +      await _method.invokeMethod<void>('sendMediaKey', {'action': action});
           +    } catch (_) {}
+          +  }
+          +
+          +  /// Copia a foto para a galeria (DCIM/Open Ultra). Exige Android 10+.
+          +  static Future<bool> savePhoto(String path) async {
+          +    if (!isAndroid) return false;
+          +    try {
+          +      return await _method.invokeMethod<bool>('savePhoto', {'path': path}) ??
+          +          false;
+          +    } catch (_) {
+          +      return false;
+          +    }
           +  }
           +
           +  /// Toca (até 30 s) ou para o alarme de "encontrar celular".
@@ -1220,14 +1328,16 @@ jobs:
                if (!isAndroid) return false;
                try {
           diff --git a/lib/protocol/bc_frame.dart b/lib/protocol/bc_frame.dart
-          index f4ec824..74f3075 100644
+          index f4ec824..4f62250 100644
           --- a/lib/protocol/bc_frame.dart
           +++ b/lib/protocol/bc_frame.dart
-          @@ -21,17 +21,26 @@ abstract final class BcOpcode {
+          @@ -21,17 +21,29 @@ abstract final class BcOpcode {
              static const int battery = 0x48;
              static const int stepGoal = 0x49;
              static const int steps30Min = 0x4A;
           -  static const int pushNotification = 0x4C;
+          +  static const int qrContact = 0x6C;
+          +  static const int qrPayment = 0x6D;
           +  static const int cycleTracking = 0x6E;
           +  static const int phoneControl = 0x6F;
           +  static const int pushNotification = 0x0B; // 0x4C não exibe nada no RL-51
@@ -1244,6 +1354,7 @@ jobs:
              static const int alarms = 0x5A;
              static const int heartRateSeries = 0x5F;
              static const int spo2Series = 0x60;
+          +  static const int remoteCamera = 0x64;
           +  static const int musicControl = 0x65;
              static const int dailySummary = 0x66;
              static const int dailyTotals = 0x69;
@@ -1252,7 +1363,7 @@ jobs:
              static const int flashEraseStatus = 0x72;
              static const int deviceCapabilities = 0x79;
           diff --git a/lib/protocol/bc_parser.dart b/lib/protocol/bc_parser.dart
-          index 216b10e..178099e 100644
+          index 216b10e..ea6887e 100644
           --- a/lib/protocol/bc_parser.dart
           +++ b/lib/protocol/bc_parser.dart
           @@ -60,7 +60,7 @@ abstract final class BcParser {
@@ -1296,7 +1407,7 @@ jobs:
              /// `0x51`: Notificação em tempo real de atividade (16 bytes: 4 × uint32 LE).
              static DailyActivityTotals? parseRealtimeActivity(
                BcFrame frame, {
-          @@ -251,25 +267,163 @@ abstract final class BcParser {
+          @@ -251,25 +267,199 @@ abstract final class BcParser {
                );
              }
 
@@ -1337,9 +1448,9 @@ jobs:
           +        0x20, // ' '
           +        ...msgBytes,
           +      ],
-               );
-             }
-
+          +    );
+          +  }
+          +
           +  /// `0x0B` com código `0x01`: abre a tela de chamada recebida.
           +  static BcFrame buildIncomingCall(String caller, String detail) =>
           +      buildPushNotification(
@@ -1435,6 +1546,42 @@ jobs:
           +    );
           +  }
           +
+          +  /// `0x64`: avisa o relógio que a câmera do celular abriu ou fechou.
+          +  static BcFrame buildCamera(bool open) => BcFrame.build(
+          +        cmd: BcOpcode.remoteCamera,
+          +        direction: BcDirection.write,
+          +        payload: [open ? 2 : 0],
+          +      );
+          +
+          +  /// `0x64` recebido: 0 = fechar, 1 = disparar, 2 = abrir.
+          +  static int? parseCamera(BcFrame frame) {
+          +    if (frame.cmd != BcOpcode.remoteCamera ||
+          +        frame.direction != BcDirection.notify ||
+          +        frame.payload.isEmpty ||
+          +        frame.payload[0] > 2) {
+          +      return null;
+          +    }
+          +    return frame.payload[0];
+          +  }
+          +
+          +  static const int maxQrBytes = 230;
+          +
+          +  /// `0x6C` (contato) / `0x6D` (pagamento): [posição, texto UTF-8].
+          +  /// `null` se o texto estiver vazio ou passar do limite do relógio.
+          +  static BcFrame? buildQrCard({
+          +    required bool payment,
+          +    required int slot,
+          +    required String content,
+          +  }) {
+          +    final data = utf8.encode(content.trim());
+          +    if (data.isEmpty || data.length > maxQrBytes) return null;
+          +    return BcFrame.build(
+          +      cmd: payment ? BcOpcode.qrPayment : BcOpcode.qrContact,
+          +      direction: BcDirection.write,
+          +      payload: [slot.clamp(0, 9), ...data],
+               );
+             }
+
           +  /// `0x6A`: relógio pede para tocar (`true`) ou parar (`false`) o celular.
           +  static bool? parseFindPhone(BcFrame frame) {
           +    if (frame.cmd != BcOpcode.findPhone ||
@@ -1468,7 +1615,7 @@ jobs:
              /// `0x43`: Sincroniza data/hora local no relógio (`uint32 LE`).
              static BcFrame buildSyncTime(DateTime localTime) {
                // No protocolo observado (`BC430204 9C57266B 84`), o relógio recebe Unix epoch ajustado pelo offset local.
-          @@ -528,6 +682,22 @@ abstract final class BcParser {
+          @@ -528,6 +718,27 @@ abstract final class BcParser {
                    return frame.direction == BcDirection.notify
                        ? 'Firmware: ${parseFirmwareVersion(frame)}'
                        : 'Consultar firmware';
@@ -1478,6 +1625,11 @@ jobs:
           +        return 'Não perturbe';
           +      case BcOpcode.cycleTracking:
           +        return 'Ciclo menstrual';
+          +      case BcOpcode.remoteCamera:
+          +        return 'Câmera remota';
+          +      case BcOpcode.qrContact:
+          +      case BcOpcode.qrPayment:
+          +        return 'Cartão QR';
           +      case BcOpcode.findPhone:
           +        return 'Encontrar celular';
           +      case BcOpcode.raiseWrist:
@@ -1575,23 +1727,209 @@ jobs:
            class NotificationPreferences {
              final bool enabled;
              final bool calls;
+          diff --git a/lib/ui/remote_camera_page.dart b/lib/ui/remote_camera_page.dart
+          new file mode 100644
+          index 0000000..8c76a52
+          --- /dev/null
+          +++ b/lib/ui/remote_camera_page.dart
+          @@ -0,0 +1,178 @@
+          +import 'dart:async';
+          +
+          +import 'package:camera/camera.dart';
+          +import 'package:material_ui/material_ui.dart';
+          +
+          +import '../ble/ultra_ble_service.dart';
+          +import '../platform/android_bridge.dart';
+          +
+          +/// Câmera do celular disparada pelo relógio.
+          +class RemoteCameraPage extends StatefulWidget {
+          +  final UltraBleService ble;
+          +
+          +  const RemoteCameraPage({super.key, required this.ble});
+          +
+          +  static bool isOpen = false;
+          +
+          +  static Future<void> open(NavigatorState navigator, UltraBleService ble) async {
+          +    if (isOpen) return;
+          +    isOpen = true;
+          +    try {
+          +      await navigator.push(
+          +        MaterialPageRoute<void>(builder: (_) => RemoteCameraPage(ble: ble)),
+          +      );
+          +    } finally {
+          +      isOpen = false;
+          +    }
+          +  }
+          +
+          +  @override
+          +  State<RemoteCameraPage> createState() => _RemoteCameraPageState();
+          +}
+          +
+          +class _RemoteCameraPageState extends State<RemoteCameraPage>
+          +    with WidgetsBindingObserver {
+          +  List<CameraDescription> _cameras = const [];
+          +  CameraController? _controller;
+          +  StreamSubscription<int>? _events;
+          +  int _index = 0;
+          +  bool _busy = false;
+          +  bool _closing = false;
+          +  String _message = 'Abrindo a câmera...';
+          +
+          +  @override
+          +  void initState() {
+          +    super.initState();
+          +    WidgetsBinding.instance.addObserver(this);
+          +    _events = widget.ble.cameraEvents.listen((event) {
+          +      if (event == 1) unawaited(_shoot());
+          +      if (event == 0) _close();
+          +    });
+          +    unawaited(_start());
+          +  }
+          +
+          +  @override
+          +  void didChangeAppLifecycleState(AppLifecycleState state) {
+          +    if (state == AppLifecycleState.paused) _close();
+          +  }
+          +
+          +  void _close() {
+          +    if (_closing || !mounted) return;
+          +    _closing = true;
+          +    Navigator.of(context).pop();
+          +  }
+          +
+          +  Future<void> _start() async {
+          +    try {
+          +      _cameras = await availableCameras();
+          +      if (_cameras.isEmpty) throw StateError('sem câmera');
+          +      await _select(0);
+          +      final ok = await widget.ble.setCameraOpen(true);
+          +      _show(ok ? 'Dispare pelo relógio' : 'Relógio desconectado');
+          +    } catch (_) {
+          +      _show('Não foi possível abrir a câmera. Confira a permissão.');
+          +    }
+          +  }
+          +
+          +  Future<void> _select(int index) async {
+          +    final old = _controller;
+          +    if (mounted) setState(() => _controller = null);
+          +    await old?.dispose();
+          +    final next = CameraController(
+          +      _cameras[index],
+          +      ResolutionPreset.max,
+          +      enableAudio: false,
+          +    );
+          +    await next.initialize();
+          +    if (!mounted) {
+          +      await next.dispose();
+          +      return;
+          +    }
+          +    setState(() {
+          +      _index = index;
+          +      _controller = next;
+          +    });
+          +  }
+          +
+          +  Future<void> _switchCamera() async {
+          +    if (_busy || _cameras.length < 2) return;
+          +    _busy = true;
+          +    try {
+          +      final current = _cameras[_index].lensDirection;
+          +      final next = _cameras.indexWhere((c) => c.lensDirection != current);
+          +      if (next >= 0) await _select(next);
+          +    } catch (_) {
+          +      _show('Não foi possível trocar de câmera.');
+          +    } finally {
+          +      _busy = false;
+          +    }
+          +  }
+          +
+          +  Future<void> _shoot() async {
+          +    final c = _controller;
+          +    if (_busy || c == null || !c.value.isInitialized) return;
+          +    _busy = true;
+          +    try {
+          +      final photo = await c.takePicture();
+          +      final saved = await AndroidNativeBridge.savePhoto(photo.path);
+          +      _show(saved ? 'Foto salva na galeria' : 'Não foi possível salvar a foto');
+          +    } catch (_) {
+          +      _show('Não foi possível tirar a foto');
+          +    } finally {
+          +      _busy = false;
+          +    }
+          +  }
+          +
+          +  void _show(String text) {
+          +    if (mounted) setState(() => _message = text);
+          +  }
+          +
+          +  @override
+          +  void dispose() {
+          +    WidgetsBinding.instance.removeObserver(this);
+          +    unawaited(_events?.cancel());
+          +    unawaited(widget.ble.setCameraOpen(false));
+          +    unawaited(_controller?.dispose());
+          +    super.dispose();
+          +  }
+          +
+          +  @override
+          +  Widget build(BuildContext context) {
+          +    final c = _controller;
+          +    return Scaffold(
+          +      appBar: AppBar(
+          +        title: const Text('Câmera remota'),
+          +        actions: [
+          +          IconButton(
+          +            onPressed: _switchCamera,
+          +            icon: const Icon(Icons.cameraswitch_outlined),
+          +          ),
+          +        ],
+          +      ),
+          +      body: Column(
+          +        children: [
+          +          Expanded(
+          +            child: Center(
+          +              child: c == null || !c.value.isInitialized
+          +                  ? const CircularProgressIndicator()
+          +                  : CameraPreview(c),
+          +            ),
+          +          ),
+          +          Padding(
+          +            padding: const EdgeInsets.all(16),
+          +            child: Column(
+          +              children: [
+          +                Text(_message, textAlign: TextAlign.center),
+          +                const SizedBox(height: 12),
+          +                FilledButton(
+          +                  onPressed: _shoot,
+          +                  child: const Text('Tirar foto'),
+          +                ),
+          +              ],
+          +            ),
+          +          ),
+          +        ],
+          +      ),
+          +    );
+          +  }
+          +}
           diff --git a/lib/ui/settings_tab.dart b/lib/ui/settings_tab.dart
-          index 3e72717..370177d 100644
+          index 3e72717..8cbb7f9 100644
           --- a/lib/ui/settings_tab.dart
           +++ b/lib/ui/settings_tab.dart
-          @@ -4,9 +4,11 @@ import '../ble/ultra_ble_service.dart';
+          @@ -4,9 +4,13 @@ import '../ble/ultra_ble_service.dart';
            import '../integrations/health_storage.dart';
            import '../integrations/webhook_sync.dart';
            import '../integrations/weather_service.dart';
+          +import '../protocol/bc_parser.dart';
           +import '../protocol/watch_models.dart';
            import 'app_theme.dart';
            import 'webhook_sync_tab.dart';
            import 'protocol_tab.dart';
+          +import 'remote_camera_page.dart';
           +import 'workouts_view.dart';
 
            class SettingsTab extends StatefulWidget {
              final UltraBleService ble;
-          @@ -341,6 +343,18 @@ class _SettingsTabState extends State<SettingsTab> {
+          @@ -341,6 +345,18 @@ class _SettingsTabState extends State<SettingsTab> {
                }
              }
 
@@ -1610,10 +1948,81 @@ jobs:
              void _openWebhookSyncPage() {
                Navigator.of(context).push(
                  MaterialPageRoute<void>(
-          @@ -474,6 +488,108 @@ class _SettingsTabState extends State<SettingsTab> {
+          @@ -474,6 +490,179 @@ class _SettingsTabState extends State<SettingsTab> {
                return 'Configurar cidade (Open-Meteo sem chave)';
              }
 
+          +  Future<void> _editQrCard(UltraBleService ble) async {
+          +    final text = TextEditingController();
+          +    var payment = false;
+          +    var slot = 0;
+          +    final send = await showDialog<bool>(
+          +      context: context,
+          +      builder: (ctx) => StatefulBuilder(
+          +        builder: (ctx, setModalState) => AlertDialog(
+          +          title: const Text('QR code no relógio'),
+          +          content: SingleChildScrollView(
+          +            child: Column(
+          +              mainAxisSize: MainAxisSize.min,
+          +              children: [
+          +                TextField(
+          +                  controller: text,
+          +                  minLines: 1,
+          +                  maxLines: 4,
+          +                  decoration: const InputDecoration(
+          +                    labelText: 'Texto ou link do QR code',
+          +                    helperText: 'Até 230 caracteres simples',
+          +                  ),
+          +                ),
+          +                DropdownButtonFormField<bool>(
+          +                  initialValue: payment,
+          +                  decoration: const InputDecoration(labelText: 'Tela'),
+          +                  items: const [
+          +                    DropdownMenuItem(value: false, child: Text('Contatos')),
+          +                    DropdownMenuItem(value: true, child: Text('Pagamentos')),
+          +                  ],
+          +                  onChanged: (v) => setModalState(() => payment = v ?? payment),
+          +                ),
+          +                DropdownButtonFormField<int>(
+          +                  initialValue: slot,
+          +                  decoration: const InputDecoration(labelText: 'Posição'),
+          +                  items: [
+          +                    for (var i = 0; i < 6; i++)
+          +                      DropdownMenuItem(value: i, child: Text('${i + 1}')),
+          +                  ],
+          +                  onChanged: (v) => slot = v ?? slot,
+          +                ),
+          +              ],
+          +            ),
+          +          ),
+          +          actions: [
+          +            TextButton(
+          +              onPressed: () => Navigator.pop(ctx, false),
+          +              child: const Text('Cancelar'),
+          +            ),
+          +            FilledButton(
+          +              onPressed: () => Navigator.pop(ctx, true),
+          +              child: const Text('Enviar'),
+          +            ),
+          +          ],
+          +        ),
+          +      ),
+          +    );
+          +    if (send != true) return;
+          +    final content = text.text;
+          +    if (BcParser.buildQrCard(payment: payment, slot: slot, content: content) ==
+          +        null) {
+          +      if (!mounted) return;
+          +      ScaffoldMessenger.of(context).showSnackBar(
+          +        const SnackBar(content: Text('Texto vazio ou longo demais.')),
+          +      );
+          +      return;
+          +    }
+          +    _reportWatchWrite(
+          +      await ble.sendQrCard(payment: payment, slot: slot, content: content),
+          +    );
+          +  }
+          +
           +  String _reminderSubtitle(WatchReminder r) => r.enabled
           +      ? 'A cada ${r.intervalMinutes} min, das ${r.startHour}h às ${r.endHour}h'
           +      : 'Desligado';
@@ -1719,7 +2128,7 @@ jobs:
              @override
              Widget build(BuildContext context) {
                final p = AppPalette.of(context);
-          @@ -521,6 +637,60 @@ class _SettingsTabState extends State<SettingsTab> {
+          @@ -521,6 +710,82 @@ class _SettingsTabState extends State<SettingsTab> {
                      ],
                    ),
 
@@ -1777,10 +2186,32 @@ jobs:
           +          ],
           +        ),
           +
+          +        const SizedBox(height: 22),
+          +        const _SettingsGroupHeader('Câmera & QR Code'),
+          +        _SettingsGroupCard(
+          +          children: [
+          +            _SettingsRow(
+          +              icon: Icons.photo_camera_outlined,
+          +              iconColor: const Color(0xFFDB2777),
+          +              title: 'Câmera remota',
+          +              subtitle: 'Dispare a câmera do celular pelo relógio',
+          +              onTap: () => RemoteCameraPage.open(Navigator.of(context), ble),
+          +            ),
+          +            _SettingsRow(
+          +              icon: Icons.qr_code_rounded,
+          +              iconColor: const Color(0xFF0891B2),
+          +              title: 'QR code no relógio',
+          +              subtitle: 'Envie um link, contato ou código de pagamento',
+          +              onTap: () => _editQrCard(ble),
+          +              showDivider: false,
+          +            ),
+          +          ],
+          +        ),
+          +
                    const SizedBox(height: 22),
                    const _SettingsGroupHeader('Clima Automático & Segundo Plano'),
                    _SettingsGroupCard(
-          @@ -576,6 +746,15 @@ class _SettingsTabState extends State<SettingsTab> {
+          @@ -576,6 +841,15 @@ class _SettingsTabState extends State<SettingsTab> {
                              sync.pendingCount > 0 ? '${sync.pendingCount}' : null,
                          onTap: _openWebhookSyncPage,
                        ),
@@ -1912,8 +2343,20 @@ jobs:
           +    );
           +  }
           +}
+          diff --git a/pubspec.yaml b/pubspec.yaml
+          index c478959..e4afcdb 100644
+          --- a/pubspec.yaml
+          +++ b/pubspec.yaml
+          @@ -17,6 +17,7 @@ dependencies:
+             http: ^1.3.0
+             image_picker: ^1.1.2
+             image: ^4.5.4
+          +  camera: ^0.11.0
+
+           dev_dependencies:
+             flutter_test:
           diff --git a/test/bc_protocol_test.dart b/test/bc_protocol_test.dart
-          index a3d4461..ed84c74 100644
+          index a3d4461..6b3b4b3 100644
           --- a/test/bc_protocol_test.dart
           +++ b/test/bc_protocol_test.dart
           @@ -1,6 +1,7 @@
@@ -1924,7 +2367,7 @@ jobs:
            import 'package:open_ultra/protocol/bc_frame.dart';
            import 'package:open_ultra/protocol/bc_parser.dart';
            import 'package:open_ultra/protocol/bcsdial.dart';
-          @@ -32,6 +33,112 @@ void main() {
+          @@ -32,6 +33,129 @@ void main() {
                  expect(b.isCharging, isFalse);
                });
 
@@ -2011,6 +2454,23 @@ jobs:
           +      expect(w.durationSeconds, 930);
           +      expect(w.distanceKm, closeTo(1.2, 1e-9));
           +      expect(w.caloriesKcal, closeTo(75.5, 1e-9));
+          +    });
+          +
+          +    test('câmera remota e QR code', () {
+          +      expect(BcParser.buildCamera(true).toHex(), 'BC6402010202');
+          +      expect(BcParser.buildCamera(false).toHex(), 'BC6402010000');
+          +      int? camera(String hex) =>
+          +          BcParser.parseCamera(BcFrame.tryParse(BcFrame.hexToBytes(hex))!);
+          +      expect(camera('BC6403010101'), 1);
+          +      expect(camera('BC6403010909'), isNull);
+          +      expect(
+          +        BcParser.buildQrCard(payment: true, slot: 0, content: 'hi')!.toHex(),
+          +        'BC6D0203006869D1',
+          +      );
+          +      expect(
+          +        BcParser.buildQrCard(payment: false, slot: 0, content: 'x' * 231),
+          +        isNull,
+          +      );
           +    });
           +
           +    test('espera entre reconexões cresce e tem limite', () {
